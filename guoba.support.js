@@ -5,7 +5,7 @@ import { normalizeAvatarReplyConfig, AVATAR_SIZES, AVATAR_DURATIONS, AVATAR_FPS 
 import { avatarOptions } from './utils/avatar/catalog.js'
 import { speakers, vits_emotion_map } from './utils/tts.js'
 import { supportConfigurations as azureRoleList } from './utils/tts/microsoft-azure.js'
-import { formatMcpServersForGuoba, stringifyMcpServersFromGuoba } from './utils/mcpServersGuoba.js'
+import { appendMcpServersImport, formatMcpServersForGuoba, stringifyMcpServersFromGuoba } from './utils/mcpServersGuoba.js'
 import { formatHookServersForGuoba, stringifyHookServersFromGuoba } from './utils/hookServersGuoba.js'
 import { RECALL_MODE_ALL } from './utils/memory/recallMode.js'
 import lodash from "lodash";
@@ -1975,13 +1975,13 @@ export function supportGuoba() {
                 label: '类型',
                 required: true,
                 defaultValue: 'stdio',
-                bottomHelpMessage: 'stdio 为本地进程模式；http 为 Streamable HTTP；sse 为 SSE',
+                bottomHelpMessage: 'Stdio 走本地进程，需填下方「命令」；Streamable HTTP 与 SSE 都连远程地址，需填「URL」。SSE 是旧协议，新服务优先用 Streamable HTTP',
                 component: 'Select',
                 componentProps: {
                   options: [
-                    { label: 'stdio', value: 'stdio' },
-                    { label: 'http', value: 'http' },
-                    { label: 'sse', value: 'sse' }
+                    { label: 'Stdio', value: 'stdio' },
+                    { label: 'Streamable HTTP', value: 'http' },
+                    { label: 'SSE', value: 'sse' }
                   ]
                 }
               },
@@ -2050,6 +2050,17 @@ export function supportGuoba() {
               }
             ]
           },
+        },
+        {
+          field: 'mcpServersImport',
+          label: '粘贴导入 MCP 服务器',
+          // 一次性搬运通道：内容只在保存时被解析并入上表，本身不落盘，成功后被清空
+          bottomHelpMessage: '把 MCP 客户端文档里的 mcpServers 片段（含外层大括号，也接受不带 mcpServers 外壳的对象）整段粘贴到这里，点保存后自动并入上面的服务器表格，并清空本框；与已有条目重名时不覆盖、直接报错；条目没写 type 但填了 url 时按 Streamable HTTP（http）导入，要旧版 SSE 需在粘贴内容里显式写 "type": "sse"；导入前需开启上方「通用 MCP 协议」；修改后需重启生效',
+          component: 'InputTextArea',
+          componentProps: {
+            rows: 6,
+            placeholder: '{\n  "mcpServers": {\n    "box": {\n      "url": "https://xxxxx.ai/mcp"\n    }\n  }\n}'
+          }
         },
         {
           field: 'enableHooks',
@@ -2947,6 +2958,8 @@ export function supportGuoba() {
         configObj.groupReply = normalizeGroupReplyConfig(configObj.groupReply)
         configObj.avatarReply = normalizeAvatarReplyConfig(configObj.avatarReply)
         configObj.mcpServers = formatMcpServersForGuoba(configObj.mcpServers)
+        // 粘贴导入框是瞬时 UI 字段：恒回空串，前端保存成功后重新拉配置回填，即完成「清空」
+        configObj.mcpServersImport = ''
         configObj.hookServers = formatHookServersForGuoba(configObj.hookServers)
 
         return configObj
@@ -2955,7 +2968,27 @@ export function supportGuoba() {
       async setConfigData(data, { Result }) {
         const candidate = lodash.cloneDeep(Config.getConfig())
         try {
+          // 粘贴导入必须在主循环之前处理并把结果写回 data.mcpServers：依赖 Object.entries 的
+          // 字段顺序会在面板里换位置后失效。写回的是行数组，由下面的 mcpServers 分支照常序列化
+          let importedMcpNames = []
+          if (`${data.mcpServersImport ?? ''}`.trim()) {
+            try {
+              const existingRows = Array.isArray(data.mcpServers)
+                ? data.mcpServers
+                : formatMcpServersForGuoba(candidate.mcpServers)
+              const merged = appendMcpServersImport(existingRows, data.mcpServersImport)
+              data.mcpServers = merged.rows
+              importedMcpNames = merged.imported
+            } catch (err) {
+              // 导入失败即整次保存失败：静默跳过会变成「提示保存成功、其实一条没导入」
+              return Result.error(`MCP 服务器导入失败: ${err.message}`)
+            }
+          }
           for (let [keyPath, value] of Object.entries(data)) {
+            // 瞬时输入框不落盘：它只服务上面的预扫，写进 config.json 只会留个死键
+            if (keyPath === 'mcpServersImport') {
+              continue
+            }
             // 处理循环任务标签删除同步
             if (keyPath === 'ScheduleTask_CronTasks_Display') {
               const remainingIds = value.map(tag => {
@@ -3026,7 +3059,9 @@ export function supportGuoba() {
 
           // 对于 config 中对象/对象数组 的修改 Proxy 对象不会执行 set() 所以要手动保存
           Config.commit(candidate)
-          return Result.ok({}, '保存成功~')
+          return Result.ok({}, importedMcpNames.length
+            ? `保存成功~（已导入 MCP 服务器：${importedMcpNames.join('、')}）`
+            : '保存成功~')
         } catch (err) {
           return Result.error(`配置保存失败：${err.message}`)
         }
