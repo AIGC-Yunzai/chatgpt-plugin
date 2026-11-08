@@ -22,9 +22,10 @@
  * 6. 仓库根不得出现 `package-lock.json` 或 `.venv`：前者是 npm 在 pnpm 工作区里跑出来的，
  *    后者是本仓已无 Python 代码的证据（临时验证的 venv 该建在系统临时目录）。
  * 7. 代码注释与 `.scratch`、`docs` 的 markdown、根指南文件里的仓库内路径引用（`docs/`、
- *    `.scratch/` 开头）必须真实存在——文档改名/删除后残留的旧路径会误导按指针找材料的窗口；
+ *    `.scratch/`、`test/` 开头）必须真实存在——文档改名/删除后残留的旧路径会误导按指针找材料的窗口；
  *    `docs/adr/<编号>` 编号简称按数字前缀匹配对应文件（如 `docs/adr/0016`）。「路径存在但
  *    内容是否支撑断言」是章节级判断，机械查不了，留在评审（AGENTS.md「逐个打开核对」规则）。
+ *    描述历史状态或记录改名前后对照的行会故意写上不存在的旧名，用行内 `lint-ignore` 豁免。
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
@@ -41,10 +42,10 @@ const NO_CONSOLE_LOG_DIRS = ['client/', 'model/']
 const JSDOC_SAME_LINE_RE = /\*\/[ \t]+(?:const|let|var|function|async[ \t]+function|export|class)\b/
 const CAMEL_LOG_PREFIX_RE = /\blogger\.(?:info|warn|error|mark|debug|blue|cyan|red)\(\s*['"`]\[([a-z][A-Za-z0-9]*)\]/
 const CONSOLE_LOG_RE = /\bconsole\.log\(/
-// 规则 7：根锚定的仓库内路径引用（`docs/…`、`.scratch/…`）。相对路径（`../adr/…`）不查，
+// 规则 7：根锚定的仓库内路径引用（`docs/…`、`.scratch/…`、`test/…`）。相对路径（`../adr/…`）不查，
 // 锚定基会随文件位置漂移；只查「从仓库根写」的形态，也是本仓注释与 spec 的主流写法。
 // 注意 `\.` 后面的 scratch 不能再带反斜杠——`\s` 是空白类，会把整个分支打死（踩过）。
-const PATH_REF_RE = /(?<![/\w])((?:docs|\.scratch)\/[\w\u4e00-\u9fff./-]+)/g
+const PATH_REF_RE = /(?<![/\w])((?:docs|\.scratch|test)\/[\w\u4e00-\u9fff./-]+)/g
 const PATH_REF_MD_DIRS = ['docs', '.scratch']
 const PATH_REF_ROOT_MDS = ['AGENTS.md', 'README.md', 'CLAUDE.md', 'GLOSSARY.md']
 

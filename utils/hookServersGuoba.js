@@ -5,14 +5,20 @@
  * { "hookServers": [...] } 包装形态。条目六个字段：enabled /
  * url（或 server 引用）/ headers / timeout / maxChars / when。
  *
- * 两类入口（见 docs/adr/0016-context-injection-hooks.md）：
- * - parseHookServersConfig：运行期每轮解析。失败整段放弃，error 一行后
- *   降级为空列表，不影响对话。
- * - stringifyHookServersFromGuoba：面板保存路径。校验失败抛错，由
- *   setConfigData 的 Result.error 拦截，不落半截配置。
+ * 三个入口：
+ * - parseHookServersConfig：运行期每轮解析（见 docs/adr/0016-context-injection-hooks.md）。
+ *   失败整段放弃，error 一行后降级为空列表，不影响对话。
+ * - stringifyHookServersFromGuoba：面板保存路径。校验失败抛错，由 setConfigData 的
+ *   Result.error 拦截，不落半截配置。
+ * - appendHookServersImport：粘贴导入路径。先整批校验再生成行，冲突一律抛错不覆盖；
+ *   由 utils/entryImport.js 分发调用（见 .scratch/entries-import/spec.md）。
  */
 
+import { normalizeKeyValueMap } from './guobaKeyValue.js'
+
 const HOOK_WHEN_VALUES = new Set(['turn', 'session'])
+/** 条目自身的字段名：既用于粘贴导入的未知键判据，也是文档里承诺的全部字段 */
+const HOOK_ENTRY_FIELD_KEYS = new Set(['enabled', 'url', 'server', 'headers', 'timeout', 'maxChars', 'when'])
 
 /**
  * 解析 hookServers 配置为条目数组
@@ -116,13 +122,14 @@ function parseHeadersFromGuoba(value, rowNumber) {
 }
 
 /** 正数校验：空值返回 undefined（不写键，走运行期默认）；0 与负数无业务语义，报错 */
-function normalizePositiveNumber(value, field, rowNumber) {
+function parsePositiveNumber(value, field, label) {
   if (value == null || `${value}`.trim() === '') {
     return undefined
   }
-  const n = Number(value)
+  // 只认数字与数字字符串：Number(true) === 1、Number([5]) === 5，会静默变成 1ms / 1 字符
+  const n = typeof value === 'number' ? value : (typeof value === 'string' ? Number(value) : NaN)
   if (!Number.isFinite(n) || n <= 0) {
-    throw new Error(`注入条目第 ${rowNumber} 行：${field} 必须是正数`)
+    throw new Error(`${label}：${field} 必须是正数`)
   }
   return n
 }
@@ -178,11 +185,11 @@ export function stringifyHookServersFromGuoba(rows) {
       entry.headers = headers
     }
 
-    const timeout = normalizePositiveNumber(row.timeout, 'timeout', rowNumber)
+    const timeout = parsePositiveNumber(row.timeout, 'timeout', `注入条目第 ${rowNumber} 行`)
     if (timeout !== undefined) {
       entry.timeout = timeout
     }
-    const maxChars = normalizePositiveNumber(row.maxChars, 'maxChars', rowNumber)
+    const maxChars = parsePositiveNumber(row.maxChars, 'maxChars', `注入条目第 ${rowNumber} 行`)
     if (maxChars !== undefined) {
       entry.maxChars = maxChars
     }
@@ -197,4 +204,130 @@ export function stringifyHookServersFromGuoba(rows) {
   })
 
   return JSON.stringify({ hookServers: entries }, null, 2)
+}
+
+/**
+ * 条目的「身份」：注入条目没有名字，同址（或同一个 server 引用）就是同一条
+ *
+ * 两者都填时两个身份都参与判重——只按 url 比，会让「同一个 server 引用但 url 不同」的条目
+ * 混进来，同一段内容照样被注入两遍。
+ */
+function hookEntryIdentities(entry) {
+  const identities = []
+  const url = `${entry?.url ?? ''}`.trim()
+  if (url) {
+    identities.push({ key: `url:${url}`, label: `地址 ${url}` })
+  }
+  const server = `${entry?.server ?? ''}`.trim()
+  if (server) {
+    identities.push({ key: `server:${server}`, label: `引用服务器 "${server}"` })
+  }
+  return identities
+}
+
+/**
+ * 把粘贴来的一段注入条目作为新行追加到面板行数组
+ *
+ * 与 MCP 侧同一条规矩：冲突一律抛错、绝不覆盖，整批要么全成要么全不成。差别是注入条目没有
+ * 名字，身份只能落在 url 或 server 引用上——同址重复不会报错，只会让同一段内容被注入两遍、
+ * 白烧 token，所以这里主动拦住。
+ *
+ * @param {object[]} existingRows 面板现有行
+ * @param {object[]} entries 粘贴里的条目数组
+ * @param {{ mcpServerNames?: Set<string>|string[] }} [options] 可用于 server 引用的服务器名
+ *   （现有 MCP 行 ∪ 同批导入的服务器）
+ * @returns {{ rows: object[], importedCount: number, ignoredKeys: string[] }}
+ */
+export function appendHookServersImport(existingRows, entries, options = {}) {
+  const rows = Array.isArray(existingRows) ? existingRows : []
+  const list = Array.isArray(entries) ? entries : []
+  if (!list.length) {
+    throw new Error('未解析到任何上下文注入条目')
+  }
+  const mcpServerNames = options?.mcpServerNames instanceof Set
+    ? options.mcpServerNames
+    : new Set(Array.isArray(options?.mcpServerNames) ? options.mcpServerNames : [])
+
+  // 已有条目先占位，粘贴内部的前序条目随后陆续占位：两处都能拦住重复
+  const seen = new Map()
+  for (const row of rows) {
+    for (const identity of hookEntryIdentities(row)) {
+      seen.set(identity.key, 'existing')
+    }
+  }
+  const duplicateSource = source => (source === 'existing' ? '与面板中已有条目' : '与本次粘贴中的另一条')
+
+  const accepted = []
+  const ignoredKeys = new Set()
+  list.forEach((entry, index) => {
+    const rowNumber = index + 1
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`第 ${rowNumber} 条注入条目必须是对象：{ "url": "..." }`)
+    }
+
+    const url = `${entry.url ?? ''}`.trim()
+    const server = `${entry.server ?? ''}`.trim()
+    if (!url && !server) {
+      throw new Error(`第 ${rowNumber} 条注入条目缺少 url 或 server 引用`)
+    }
+    // 引用写错名字时运行期只会 warn 一行然后永远跳过，导入期点名才查得出来
+    if (server && !mcpServerNames.has(server)) {
+      throw new Error(`第 ${rowNumber} 条注入条目的 server 引用 "${server}" 不在 mcpServers 中；请先添加该服务器，或在同一次粘贴里一起导入`)
+    }
+
+    const when = `${entry.when ?? ''}`.trim() || 'turn'
+    if (!HOOK_WHEN_VALUES.has(when)) {
+      throw new Error(`第 ${rowNumber} 条注入条目的 when 只能是 turn 或 session`)
+    }
+    // 0 与负数无业务语义（0ms 必超时、0 字符截成空），运行期会静默回默认值，导入期直接拒绝
+    const label = `第 ${rowNumber} 条注入条目`
+    const timeout = parsePositiveNumber(entry.timeout, 'timeout', label)
+    const maxChars = parsePositiveNumber(entry.maxChars, 'maxChars', label)
+
+    if (entry.headers != null && (typeof entry.headers !== 'object' || Array.isArray(entry.headers))) {
+      throw new Error(`第 ${rowNumber} 条注入条目的 headers 必须是键值对象：{ "Authorization": "Bearer ..." }`)
+    }
+
+    const identities = hookEntryIdentities(entry)
+    const hit = identities.find(identity => seen.has(identity.key))
+    if (hit) {
+      throw new Error(`注入条目${duplicateSource(seen.get(hit.key))}重复（${hit.label}），已取消导入；如需两条请先改地址或删除旧条目`)
+    }
+    for (const identity of identities) {
+      seen.set(identity.key, 'batch')
+    }
+
+    for (const key of Object.keys(entry)) {
+      if (!HOOK_ENTRY_FIELD_KEYS.has(key)) {
+        ignoredKeys.add(key)
+      }
+    }
+
+    // 落表前做归一：去掉首尾空白、补上缺省的 when；空键的 headers 在这里就丢掉，
+    // 留到保存链路才报错的话，用户对不上是粘贴内容里的哪一条
+    const normalized = { ...entry, when }
+    if (url) {
+      normalized.url = url
+    } else {
+      delete normalized.url
+    }
+    if (server) {
+      normalized.server = server
+    } else {
+      delete normalized.server
+    }
+    if (entry.headers) {
+      normalized.headers = normalizeKeyValueMap(entry.headers, { field: 'headers', where: label })
+    }
+    if (timeout !== undefined) {
+      normalized.timeout = timeout
+    }
+    if (maxChars !== undefined) {
+      normalized.maxChars = maxChars
+    }
+    accepted.push(normalized)
+  })
+
+  const importedRows = formatHookServersForGuoba(accepted)
+  return { rows: [...rows, ...importedRows], importedCount: accepted.length, ignoredKeys: [...ignoredKeys].sort() }
 }

@@ -2,6 +2,8 @@
 
 Status: done（2026-11-08：三张 ticket 全部完成，`npm run check` 全绿；面板交互未在真实宿主点验）
 
+> 范围已扩展：本 spec 只覆盖「粘贴导入 MCP 服务器」。同一输入框后来改为同时支持上下文注入条目（`hookServers`），字段键也从 `mcpServersImport` 改为 `entriesImport`，见 `.scratch/entries-import/spec.md`。本文件描述的重名报错、未知键处理等规则仍有效，实现位置以新 spec 为准。
+
 ## Problem Statement
 
 在锅巴里配置一个 MCP 服务器，用户得照着别人的文档把 `url` / `command` / `args` / `env` / `headers` 一条条抄进「MCP 服务器配置」这张 GSubForm 的各个小格子里。而全网的 MCP 客户端都以「一段 `mcpServers` JSON」的形式分发配置：
@@ -92,7 +94,7 @@ Status: done（2026-11-08：三张 ticket 全部完成，`npm run check` 全绿�
 - 好测试的标准：只断言这个接缝对外可见的行为（返回的行、抛出的错误），不碰内部实现；不测未触及的路径。
 - 测什么：`appendMcpServersImport` 的边界——外层包裹与裸映射两种形状、缺 `type` 推断为 `http`、显式 `type` 优先、stdio 的 `args`/`env` 落成多行文本、http 的 `headers` 落成多行文本、重名抛错且点名（含带空格的键）、空白输入无副作用、非法 JSON 抛错带中文定位、整段单服务器对象报错、条目值非对象抛错、`type` 非法报错、缺 `url`/`command` 报错、超 64KB 抛错、追加顺序、`existingRows` 非数组不炸，以及不传 `urlType` 时仍推断 `sse`。
 - 先例：`test/mcpHeaders.test.mjs`、`test/mcpToolFilter.test.mjs`——同一族纯函数工具的单测，都是 `node --test` 直跑、零宿主依赖。
-- 面板接线（`guoba.support.js` 三处）由 `test/mcpServersImportSave.test.mjs` 覆盖：与 `test/configBaseUrl.test.js` 同一套子进程桩（mock 语音依赖、cwd 指临时目录、`Result` 换返回对象的替身），驱动真实 `setConfigData` / `getConfigData`。钉四件事——条目写进 `config.json` 且面板读得回、导入框不落盘且回空串、重名与非法 JSON 走 `Result.error` 且文件不变、现有行在前新条目在后。
+- 面板接线（`guoba.support.js` 三处）由 `test/entryImportSave.test.mjs` 覆盖：与 `test/configBaseUrl.test.js` 同一套子进程桩（mock 语音依赖、cwd 指临时目录、`Result` 换返回对象的替身），驱动真实 `setConfigData` / `getConfigData`。钉四件事——条目写进 `config.json` 且面板读得回、导入框不落盘且回空串、重名与非法 JSON 走 `Result.error` 且文件不变、现有行在前新条目在后。
   - 修正记录：初版以「本仓没有面板测试、也不为它造桩」为由跳过，这个判断是错的——同族桩早就在 `test:config` 里（`configBaseUrl` / `botReplyWhitelist`），代价只是一次没读测试指南。
 - 新测试文件必须挂进某个 `test:*` 脚本，且该脚本必须接进 `npm run check`（`test/lint.check.mjs` 的规则 3 与规则 5 会直接报错）。
 
@@ -135,5 +137,5 @@ Status: done（2026-11-08：三张 ticket 全部完成，`npm run check` 全绿�
 
 ### 2026-11-08 复盘（retro）后的环境修复
 
-- **最大问题不是代码，是我判断错了「面板不可测」**：`test/configBaseUrl.test.js` 早在驱动 `supportGuoba().configInfo.setConfigData/getConfigData`，`test/botReplyWhitelist.test.mjs` 的头注释也写明了这套做法。漏读测试指南的代价是接线「盲着上线」，靠两轮评审才发现类型分支等缺陷。已补 `test/mcpServersImportSave.test.mjs` 并入 `test:config`。
+- **最大问题不是代码，是我判断错了「面板不可测」**：`test/configBaseUrl.test.js` 早在驱动 `supportGuoba().configInfo.setConfigData/getConfigData`，`test/botReplyWhitelist.test.mjs` 的头注释也写明了这套做法。漏读测试指南的代价是接线「盲着上线」，靠两轮评审才发现类型分支等缺陷。已补 `test/entryImportSave.test.mjs` 并入 `test:config`。
 - 环境侧补了三条（改 `docs/agent-guides/configuration.md` 与 `AGENTS.md`）：锅巴保存链路可测的指针 + 面板前端 `savePluginConfigData` 的定位（省掉下次读 425KB minified 的考古）；「跨位置断言」规则扩大到「某个默认值 / 某处机制的行为」并要求把核对过的位置列进汇报；「开工许可」补上「用户直接调用实施类 skill 即视为许可」。

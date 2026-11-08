@@ -25,5 +25,5 @@
 
 ## 现场状态
 
-- 工作区有**未提交**的上一 feature（浮现注入）实现：utils/breathHook.js（withSurfaceInjection，拉取核心）、model/core.js 四分支接线、config.js 三键、test/surfaceInjection.test.mjs、GLOSSARY/ADR/锅巴。它是票 02 的**底座**（参数化而非重写），不要还原、不要顺手提交，commit 由用户明示。
+- 工作区有**未提交**的上一 feature（浮现注入）实现：utils/breathHook.js（withSurfaceInjection，拉取核心）、model/core.js 四分支接线、config.js 三键、`test/` 下的 surfaceInjection 单测、GLOSSARY/ADR/锅巴。它是票 02 的**底座**（参数化而非重写），不要还原、不要顺手提交，commit 由用户明示。
 - 四张票全部未开工，01 是 frontier。

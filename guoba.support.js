@@ -5,8 +5,9 @@ import { normalizeAvatarReplyConfig, AVATAR_SIZES, AVATAR_DURATIONS, AVATAR_FPS 
 import { avatarOptions } from './utils/avatar/catalog.js'
 import { speakers, vits_emotion_map } from './utils/tts.js'
 import { supportConfigurations as azureRoleList } from './utils/tts/microsoft-azure.js'
-import { appendMcpServersImport, formatMcpServersForGuoba, stringifyMcpServersFromGuoba } from './utils/mcpServersGuoba.js'
+import { formatMcpServersForGuoba, stringifyMcpServersFromGuoba } from './utils/mcpServersGuoba.js'
 import { formatHookServersForGuoba, stringifyHookServersFromGuoba } from './utils/hookServersGuoba.js'
+import { importEntries } from './utils/entryImport.js'
 import { RECALL_MODE_ALL } from './utils/memory/recallMode.js'
 import lodash from "lodash";
 
@@ -51,6 +52,30 @@ function botAccountOptions() {
     if (id) add(id, `${id}（当前未登录）`)
   }
   return options
+}
+
+/**
+ * 粘贴导入的成功提示后缀：用户唯一能确认「解析成了什么、有哪些键没用上」的反馈
+ *
+ * @param {{ importedMcpServers: string[], importedHookCount: number, ignoredKeys: string[] }|null} summary
+ * @returns {string} 形如「（已导入 MCP 服务器：box；注入条目 2 条）」，无导入时为空串
+ */
+function formatImportSummary(summary) {
+  if (!summary) {
+    return ''
+  }
+  const parts = []
+  if (summary.importedMcpServers?.length) {
+    parts.push(`MCP 服务器：${summary.importedMcpServers.join('、')}`)
+  }
+  if (summary.importedHookCount) {
+    parts.push(`注入条目 ${summary.importedHookCount} 条`)
+  }
+  // 凭据类字段被静默丢掉是最难查的形态（上一轮 Authorization 就是），所以列出来
+  if (summary.ignoredKeys?.length) {
+    parts.push(`已忽略未知键：${summary.ignoredKeys.join('、')}`)
+  }
+  return parts.length ? `（已导入 ${parts.join('；')}）` : ''
 }
 
 // 支持锅巴
@@ -1946,6 +1971,17 @@ export function supportGuoba() {
           component: 'Switch'
         },
         {
+          field: 'entriesImport',
+          label: '粘贴导入',
+          // 一次性搬运通道：内容只在保存时被解析并入对应表格，本身不落盘，成功后被清空
+          bottomHelpMessage: '支持：MCP 服务器 {"mcpServers": {…}}与上下文注入条目 {"hookServers": […]}',
+          component: 'InputTextArea',
+          componentProps: {
+            rows: 8,
+            placeholder: '{\n  "mcpServers": {\n    "box": {\n      "url": "https://xxxxx.ai/mcp"\n    }\n  },\n  "hookServers": [\n    { "url": "https://xxxxx.ai/hook", "when": "turn" }\n  ]\n}'
+          }
+        },
+        {
           field: 'mcpServers',
           label: 'MCP 服务器配置',
           bottomHelpMessage: '配置 MCP 服务器: stdio 使用 command/args/env，http 使用 Streamable HTTP，sse 使用旧版 SSE；修改后需要重启生效',
@@ -2050,17 +2086,6 @@ export function supportGuoba() {
               }
             ]
           },
-        },
-        {
-          field: 'mcpServersImport',
-          label: '粘贴导入 MCP 服务器',
-          // 一次性搬运通道：内容只在保存时被解析并入上表，本身不落盘，成功后被清空
-          bottomHelpMessage: '把 MCP 客户端文档里的 mcpServers 片段（含外层大括号，也接受不带 mcpServers 外壳的对象）整段粘贴到这里，点保存后自动并入上面的服务器表格，并清空本框；与已有条目重名时不覆盖、直接报错；条目没写 type 但填了 url 时按 Streamable HTTP（http）导入，要旧版 SSE 需在粘贴内容里显式写 "type": "sse"；导入前需开启上方「通用 MCP 协议」；修改后需重启生效',
-          component: 'InputTextArea',
-          componentProps: {
-            rows: 6,
-            placeholder: '{\n  "mcpServers": {\n    "box": {\n      "url": "https://xxxxx.ai/mcp"\n    }\n  }\n}'
-          }
         },
         {
           field: 'enableHooks',
@@ -2959,7 +2984,7 @@ export function supportGuoba() {
         configObj.avatarReply = normalizeAvatarReplyConfig(configObj.avatarReply)
         configObj.mcpServers = formatMcpServersForGuoba(configObj.mcpServers)
         // 粘贴导入框是瞬时 UI 字段：恒回空串，前端保存成功后重新拉配置回填，即完成「清空」
-        configObj.mcpServersImport = ''
+        configObj.entriesImport = ''
         configObj.hookServers = formatHookServersForGuoba(configObj.hookServers)
 
         return configObj
@@ -2968,25 +2993,32 @@ export function supportGuoba() {
       async setConfigData(data, { Result }) {
         const candidate = lodash.cloneDeep(Config.getConfig())
         try {
-          // 粘贴导入必须在主循环之前处理并把结果写回 data.mcpServers：依赖 Object.entries 的
-          // 字段顺序会在面板里换位置后失效。写回的是行数组，由下面的 mcpServers 分支照常序列化
-          let importedMcpNames = []
-          if (`${data.mcpServersImport ?? ''}`.trim()) {
+          // 粘贴导入必须在主循环之前处理并把结果写回 data.mcpServers / data.hookServers：依赖
+          // Object.entries 的字段顺序会在面板里换位置后失效。写回的是行数组，由下面各自的分支序列化
+          let importSummary = null
+          if (`${data.entriesImport ?? ''}`.trim()) {
             try {
-              const existingRows = Array.isArray(data.mcpServers)
-                ? data.mcpServers
-                : formatMcpServersForGuoba(candidate.mcpServers)
-              const merged = appendMcpServersImport(existingRows, data.mcpServersImport)
-              data.mcpServers = merged.rows
-              importedMcpNames = merged.imported
+              const imported = importEntries({
+                mcpServers: Array.isArray(data.mcpServers) ? data.mcpServers : formatMcpServersForGuoba(candidate.mcpServers),
+                hookServers: Array.isArray(data.hookServers) ? data.hookServers : formatHookServersForGuoba(candidate.hookServers)
+              }, data.entriesImport)
+              // 只写回粘贴里出现的段：只贴注入条目时若照着旧配置重建服务器表，
+              // 会把用户刚删光的行复活
+              if (imported.mcpServers) {
+                data.mcpServers = imported.mcpServers
+              }
+              if (imported.hookServers) {
+                data.hookServers = imported.hookServers
+              }
+              importSummary = imported
             } catch (err) {
               // 导入失败即整次保存失败：静默跳过会变成「提示保存成功、其实一条没导入」
-              return Result.error(`MCP 服务器导入失败: ${err.message}`)
+              return Result.error(`粘贴导入失败: ${err.message}`)
             }
           }
           for (let [keyPath, value] of Object.entries(data)) {
             // 瞬时输入框不落盘：它只服务上面的预扫，写进 config.json 只会留个死键
-            if (keyPath === 'mcpServersImport') {
+            if (keyPath === 'entriesImport') {
               continue
             }
             // 处理循环任务标签删除同步
@@ -3059,9 +3091,7 @@ export function supportGuoba() {
 
           // 对于 config 中对象/对象数组 的修改 Proxy 对象不会执行 set() 所以要手动保存
           Config.commit(candidate)
-          return Result.ok({}, importedMcpNames.length
-            ? `保存成功~（已导入 MCP 服务器：${importedMcpNames.join('、')}）`
-            : '保存成功~')
+          return Result.ok({}, `保存成功~${formatImportSummary(importSummary)}`)
         } catch (err) {
           return Result.error(`配置保存失败：${err.message}`)
         }

@@ -2,7 +2,7 @@
 
 Status: done（2026-11-08：test:mcpServersImport 18/18，npm run check 全绿）
 Blocked by: 无
-涉及：`utils/mcpServersGuoba.js`、`test/mcpServersImport.test.mjs`、`package.json`
+涉及：`utils/mcpServersGuoba.js`、`test/entryImport.test.mjs`、`package.json`
 
 ## 做什么
 
@@ -16,8 +16,8 @@ Blocked by: 无
    - 逐条目校验，任一不合法即整批抛错点名：值为普通对象；`type` 若写了必须是 stdio/http/sse；按最终类型校验必填字段（stdio 要 `command`、http/sse 要 `url`）；与最终类型不匹配的已知字段拒绝（stdio 的 `headers`、http/sse 的 `args`/`env`），否则会显示在面板里却在保存时被丢弃。
    - 与现有行 `name`（trim 后）或同批前序条目重名 → 抛错，消息点名该条目并说明「已取消导入」。
    - 通过校验 → 现有行在前、导入行按粘贴顺序追加；导入行由 `formatMcpServersForGuoba({ mcpServers: … }, { urlType: 'http' })` 生成。
-3. 测试 `test/mcpServersImport.test.mjs` 覆盖：包裹形状、裸映射、缺 `type`→`http`、显式 `type: 'stdio'` 优先且 `args`/`env` 落成换行文本、`headers` 落成换行文本、重名抛错且消息含条目名（含带空格的键）、空白输入无副作用、非法 JSON 抛错带中文定位、整段单服务器对象报错、条目值非对象报错、`type` 非法报错、缺 `url`/`command` 报错、超 64KB 抛错、追加顺序、`existingRows` 传 `undefined` 不炸、不传 `urlType` 时仍 `sse`。
-4. `package.json` 增 `test:mcpServersImport`（`node --test --test-force-exit test/mcpServersImport.test.mjs`），并接进 `check` 链（放在 `test:mcpToolFilter` 之后）。
+3. 测试 `test/entryImport.test.mjs` 覆盖：包裹形状、裸映射、缺 `type`→`http`、显式 `type: 'stdio'` 优先且 `args`/`env` 落成换行文本、`headers` 落成换行文本、重名抛错且消息含条目名（含带空格的键）、空白输入无副作用、非法 JSON 抛错带中文定位、整段单服务器对象报错、条目值非对象报错、`type` 非法报错、缺 `url`/`command` 报错、超 64KB 抛错、追加顺序、`existingRows` 传 `undefined` 不炸、不传 `urlType` 时仍 `sse`。
+4. `package.json` 增 `test:entryImport`（`node --test --test-force-exit test/entryImport.test.mjs`），并接进 `check` 链（放在 `test:mcpToolFilter` 之后）。
 
 ## 验收要点
 

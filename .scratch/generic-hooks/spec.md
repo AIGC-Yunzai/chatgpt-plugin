@@ -61,7 +61,7 @@ Bot 主人想把外部记忆/知识服务的内容自动送进对话上下文，
 
 ## Testing Decisions
 
-- **唯一新增缝：helper 模块级纯逻辑单测**（stub 全局 fetch/logger，先例 `test/surfaceInjection.test.mjs`），不为测试新开其他缝。
+- **唯一新增缝：helper 模块级纯逻辑单测**（stub 全局 fetch/logger，先例 `test/contextInjection.test.mjs`），不为测试新开其他缝。
   - 票 ①：条目列表解析（JSON 失败降级、server 引用解析与优先级、`${ENV}` 插值、enabled/when 过滤）；单条目拉取（双协议、截断后缀、超时、401/空/网络错误、多 header）；多条目按序拼接与单条失败隔离；session 触发判定。
   - 票 ②：headers 透传与 `${ENV}` 插值的纯函数测试。
   - 票 ③：冲突检测纯函数测试（同名拒绝后到者、include/exclude 生效、无冲突时原名保留）。

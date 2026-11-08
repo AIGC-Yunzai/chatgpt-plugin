@@ -1,3 +1,5 @@
+import { normalizeKeyValueMap } from './guobaKeyValue.js'
+
 const MCP_SERVER_TYPES = new Set(['stdio', 'http', 'sse'])
 /** 只对 http/sse 有意义：条目缺 type 但填了 url 时的推断值 */
 const MCP_URL_SERVER_TYPES = new Set(['http', 'sse'])
@@ -5,9 +7,7 @@ const MCP_URL_SERVER_TYPES = new Set(['http', 'sse'])
 const MCP_DEFAULT_URL_TYPE = 'sse'
 /** 粘贴导入的推断值：MCP 生态约定 url 不带 type 即 Streamable HTTP，SSE 需显式声明 */
 const MCP_IMPORT_URL_TYPE = 'http'
-/** 粘贴导入的容量上限：config.json 每次启动都要读，避免误粘大段内容写盘 */
-const MCP_IMPORT_MAX_CHARS = 64 * 1024
-/** 服务器条目自身的字段名，用来识别「粘了一个不带名字的单服务器对象」 */
+/** 服务器条目自身的字段名，用来识别「粘了一个不带名字的单服务器对象」，也用作未知键判据 */
 const MCP_SERVER_FIELD_KEYS = new Set(['name', 'type', 'url', 'command', 'args', 'env', 'headers', 'enabled', 'include', 'exclude'])
 
 export function parseMcpServersConfig(value, throwOnError = false) {
@@ -249,44 +249,33 @@ export function stringifyMcpServersFromGuoba(rows) {
 }
 
 /**
- * 把粘贴来的一段 mcpServers JSON 作为新行追加到面板行数组
+ * 把一段已解析的 mcpServers 映射作为新行追加到面板行数组
  *
  * 叫「追加」而不是「合并」：重名一律抛错，绝不覆盖。粘贴的语义是「加一条」而不是「改一条」，
  * 静默覆盖会把手调过的 include/exclude 一起冲掉，而用户看不到表格里的旧值，只会事后才发现。
  * 整次导入要么全成要么全不成（先整体校验再生成行），调用方据此让整次保存失败、保留输入框供改名重试。
  *
- * @returns {{ rows: object[], imported: string[] }} rows 为追加后的面板行，现有行在前
+ * 解析与体积上限由 entryImport 统一把守，本函数只吃已解析的映射。
+ *
+ * @param {object[]} existingRows 面板现有行
+ * @param {object} servers 名字 → 条目配置 的映射
+ * @returns {{ rows: object[], imported: string[], ignoredKeys: string[] }} rows 为追加后的面板行，现有行在前
  */
-export function appendMcpServersImport(existingRows, importText) {
+export function appendMcpServersImport(existingRows, servers) {
   const rows = Array.isArray(existingRows) ? existingRows : []
-  const text = `${importText ?? ''}`.trim()
-  if (!text) {
-    return { rows, imported: [] }
-  }
-  if (text.length > MCP_IMPORT_MAX_CHARS) {
-    throw new Error(`导入内容过大（${text.length} 字符，上限 ${MCP_IMPORT_MAX_CHARS}）`)
-  }
-
-  let servers
-  try {
-    servers = parseMcpServersConfig(text, true)
-  } catch (err) {
-    // 解析器自身的报错是英文的，这里补一层中文定位，原始细节保留在后面
-    throw new Error(`不是合法的 mcpServers JSON：${err.message}`)
-  }
-
-  const rawNames = Object.keys(servers)
+  const rawNames = Object.keys(servers || {})
   if (!rawNames.length) {
     throw new Error('未解析到任何 MCP 服务器条目')
   }
   // 常见误用：把单个服务器对象整个粘进来，没有「名字」这一层键
   if (rawNames.every(name => MCP_SERVER_FIELD_KEYS.has(name))) {
-    throw new Error('这看起来是单个服务器对象，缺少名字作为键；请写成 { "mcpServers": { "<名字>": { ... } } } 的形式')
+    throw new Error('这看起来是单个服务器对象，缺少名字作为键；请写成 { "mcpServers": { "<名字>": { ... } } } 的形式；若这是上下文注入条目，请改成数组形式：[ { "url": "..." } ]')
   }
 
   const existingNames = new Set(rows.map(row => `${row?.name ?? ''}`.trim()).filter(Boolean))
   const importedServers = {}
   const importedNames = []
+  const ignoredKeys = new Set()
   // 先整体校验再生成行：任一条目不合法就不产生半截导入
   for (const rawName of rawNames) {
     const name = `${rawName}`.trim()
@@ -324,11 +313,29 @@ export function appendMcpServersImport(existingRows, importText) {
       }
     }
 
+    // 插件不认识的键会在下面格式化时被丢掉；记下来给保存提示，别让凭据类字段静默消失
+    for (const key of Object.keys(config)) {
+      if (!MCP_SERVER_FIELD_KEYS.has(key)) {
+        ignoredKeys.add(key)
+      }
+    }
+
+    // env/headers 在面板里是每行 KEY=value 的文本，保存时会按第一个 = 二次解析：
+    // 空键、键含 =、键值含换行都会在那一层被拆坏或报出对不上号的错，这里先做卫生检查
+    const normalized = { ...config }
+    const where = `条目 "${name}"`
+    if (type === 'stdio' && config.env && typeof config.env === 'object') {
+      normalized.env = normalizeKeyValueMap(config.env, { field: 'env', where })
+    }
+    if (type !== 'stdio' && config.headers && typeof config.headers === 'object') {
+      normalized.headers = normalizeKeyValueMap(config.headers, { field: 'headers', where })
+    }
+
     // 用 trim 后的名字重建：粘贴里带空格的键不该绕开重名检查，也不该原样进配置
-    importedServers[name] = config
+    importedServers[name] = normalized
     importedNames.push(name)
   }
 
   const importedRows = formatMcpServersForGuoba({ mcpServers: importedServers }, { urlType: MCP_IMPORT_URL_TYPE })
-  return { rows: [...rows, ...importedRows], imported: importedNames }
+  return { rows: [...rows, ...importedRows], imported: importedNames, ignoredKeys: [...ignoredKeys].sort() }
 }

@@ -12,7 +12,7 @@
  *  5. session 触发：仅 isNewConversation 为真时拉取
  *  6. memoization：同一 prepared（主备/重建路径）只拉取一次，失败也记忆
  *
- * 先例：test/surfaceInjection.test.mjs（其被测对象已由本机制泛化取代）。
+ * 先例：原浮现注入的单测（随机制泛化并入本文件，不再单独存在）。
  * 运行：node --test test/contextInjection.test.mjs
  */
 import { test, describe, afterEach } from 'node:test'
