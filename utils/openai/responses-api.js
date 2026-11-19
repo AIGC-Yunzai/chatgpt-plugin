@@ -4,6 +4,66 @@
  * Chat Completions message protocol used by chatgpt-api.js.
  */
 import { fetchWithConnectionRetry } from '../network-retry.js'
+import { pickCacheUsage } from './cacheUsage.js'
+
+/** 已经打过「上游没给缓存字段」日志的 provider。客户端是每条消息新建的，标志不能挂在实例上 */
+const usageShapeLogged = new Set()
+
+/**
+ * 把本轮群聊环境插到本轮提问之前（只进请求，调用方落库的聊天记录不受影响）。
+ *
+ * system/instructions 一旦混进每轮都变的群聊记录，上游就完全不认缓存；反过来把它
+ * 放进请求里的独立 user 项，instructions 才能稳定下来。
+ *
+ * @param {string | Array<object>} input Responses input（字符串或 item 列表）
+ * @param {string} [turnContext] 本轮群聊环境，空串/未提供时原样返回
+ * @returns {string | Array<object>}
+ */
+function appendTurnContext(input, turnContext) {
+  if (!turnContext) return input
+  const item = { role: 'user', content: turnContext }
+  if (typeof input === 'string') return [item, { role: 'user', content: input }]
+  if (!Array.isArray(input)) return input
+  const items = [...input]
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (items[i]?.role === 'user') {
+      items.splice(i, 0, item)
+      return items
+    }
+  }
+  // 工具回填轮的 input 只有 function_call_output，没有用户轮可挂；
+  // 硬塞到末尾会打乱工具链顺序，这里保持原样（与 Gemini 工具轮一致）。
+  return input
+}
+
+/**
+ * 增量续聊（store）模式下把上下文并进本轮 user 项，不新增条目。
+ *
+ * 该模式的 input 会被上游存进服务端会话：多塞一条 user 项等于每轮往会话历史里
+ * 留一份完整群记录，越聊越大；合并进本轮内容则与「用户这轮说了什么」同生命周期。
+ *
+ * @param {string | Array<object>} input
+ * @param {string} [turnContext]
+ * @returns {string | Array<object>}
+ */
+function mergeTurnContext(input, turnContext) {
+  if (!turnContext) return input
+  if (typeof input === 'string') return `${turnContext}\n\n${input}`
+  if (!Array.isArray(input)) return input
+  const items = [...input]
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (items[i]?.role !== 'user') continue
+    const content = items[i].content
+    items[i] = {
+      ...items[i],
+      content: typeof content === 'string'
+        ? `${turnContext}\n\n${content}`
+        : [{ type: 'input_text', text: turnContext }, ...(Array.isArray(content) ? content : [])]
+    }
+    return items
+  }
+  return input
+}
 
 export class ResponsesAPI {
   constructor (opts = {}) {
@@ -89,6 +149,7 @@ export class ResponsesAPI {
   async sendMessage (input, opts = {}) {
     const {
       instructions,
+      turnContext,
       completionParams = {},
       store = false,
       previousResponseId,
@@ -104,7 +165,7 @@ export class ResponsesAPI {
     const timeout = timeoutMs ? setTimeout(() => controller.abort(), timeoutMs) : undefined
     const body = {
       ...requestParams,
-      input,
+      input: store ? mergeTurnContext(input, turnContext) : appendTurnContext(input, turnContext),
       instructions,
       store: Boolean(store),
       stream: false
@@ -144,47 +205,60 @@ export class ResponsesAPI {
       if (this._debug) logger.info('[Chatgpt][Responses] response:', JSON.stringify(response, null, 2))
 
       const usage = response.usage || {}
-      const inputTokens = usage.input_tokens ?? usage.prompt_tokens
-      const outputTokens = usage.output_tokens ?? usage.completion_tokens
-      const reportedCacheReadTokens = usage.cache_read_input_tokens
-        ?? usage.prompt_tokens_details?.cached_tokens
-        ?? usage.input_tokens_details?.cached_tokens
+      // 上游没给 usage 时不要伪造 0：日志必须能区分「没上报」与「真的没花」
+      const reportedInputTokens = typeof (usage.input_tokens ?? usage.prompt_tokens) === 'number'
+        ? (usage.input_tokens ?? usage.prompt_tokens)
+        : undefined
+      const reportedOutputTokens = typeof (usage.output_tokens ?? usage.completion_tokens) === 'number'
+        ? (usage.output_tokens ?? usage.completion_tokens)
+        : undefined
+      const inputTokens = reportedInputTokens ?? 0
+      // 字段映射统一走 pickCacheUsage：OpenAI / Anthropic / DeepSeek / 中转的写法都要认
+      const { read: reportedCacheReadTokens, write: reportedCacheWriteTokens } = pickCacheUsage(usage)
       const cacheReadTokens = reportedCacheReadTokens ?? 0
-      const reportedCacheWriteTokens = usage.cache_creation_input_tokens
-        ?? usage.prompt_tokens_details?.cache_write_tokens
-        ?? usage.input_tokens_details?.cache_write_tokens
       const cacheWriteTokens = reportedCacheWriteTokens ?? 0
       const reportedReasoningTokens = usage.output_tokens_details?.reasoning_tokens
         ?? usage.completion_tokens_details?.reasoning_tokens
         ?? usage.reasoning_tokens
       const reasoningTokens = reportedReasoningTokens ?? 0
-      const rawOutputTokens = outputTokens ?? 0
+      const rawOutputTokens = reportedOutputTokens ?? 0
       const answerTokens = rawOutputTokens >= reasoningTokens
         ? rawOutputTokens - reasoningTokens
         : rawOutputTokens
-      if (typeof inputTokens === 'number') {
-        const cachedInputTokens = cacheReadTokens + cacheWriteTokens
-        const freshInputTokens = inputTokens >= cachedInputTokens
-          ? inputTokens - cachedInputTokens
-          : inputTokens
-        const cacheableInputTokens = freshInputTokens + cachedInputTokens
-        const cacheHitRate = cacheableInputTokens > 0
-          ? (cacheReadTokens / cacheableInputTokens) * 100
-          : 0
-        const totalTokenCount = usage.total_tokens ?? inputTokens + (outputTokens ?? 0)
-        const cacheWriteInfo = reportedCacheWriteTokens == null
-          ? ''
-          : ` | 缓存写入(${cacheWriteTokens})`
-        const reasoningInfo = reportedReasoningTokens == null
-          ? ''
-          : ` | 推理Token(${reasoningTokens})`
-        const cacheReadInfo = reportedCacheReadTokens == null
-          ? ''
+      const cachedInputTokens = cacheReadTokens + cacheWriteTokens
+      const freshInputTokens = inputTokens >= cachedInputTokens
+        ? inputTokens - cachedInputTokens
+        : inputTokens
+      const cacheableInputTokens = freshInputTokens + cachedInputTokens
+      // 分母由 input_tokens 撑着：缺这个字段时百分比没有意义，只报命中绝对量
+      const cacheHitRate = reportedInputTokens != null && cacheableInputTokens > 0
+        ? (cacheReadTokens / cacheableInputTokens) * 100
+        : null
+      // 上游只报了输入量、没报输出量时，回答量与累计量显示「未报告」，不拿 0 顶替
+      const totalTokenCount = typeof usage.total_tokens === 'number'
+        ? usage.total_tokens
+        : reportedOutputTokens == null ? null : inputTokens + reportedOutputTokens
+      const cacheWriteInfo = reportedCacheWriteTokens == null
+        ? ''
+        : ` | 缓存写入(${cacheWriteTokens})`
+      // 首次没有缓存字段时打出 usage 键名，用于分辨真 0 / 假 0（按通道只打一次；
+      // providerName 为空时用 baseUrl 区分，否则所有未命名通道共用一个键）
+      const shapeKey = this._providerName || this._apiBaseUrl || 'default'
+      if (reportedCacheReadTokens == null && !usageShapeLogged.has(shapeKey)) {
+        usageShapeLogged.add(shapeKey)
+        logger.info(`[Chatgpt][Responses] 本次响应没有缓存字段；上游 usage 键：${Object.keys(usage).join(', ') || '(空)'}`)
+      }
+      const reasoningInfo = reportedReasoningTokens == null
+        ? ''
+        : ` | 推理Token(${reasoningTokens})`
+      const cacheReadInfo = reportedCacheReadTokens == null
+        ? ''
+        : cacheHitRate == null
+          ? ` | 缓存命中(${cacheReadTokens})`
           : ` | 缓存命中(${cacheReadTokens}, ${cacheHitRate.toFixed(1)}%)`
-        logger.info(`[Chatgpt][Responses]${this._providerName ? `[${this._providerName}]` : ''} 输入Token(${inputTokens})${maxOutputTokens ? ` | 回复上限(${maxOutputTokens})` : ''} | 回答Token(${answerTokens})${reasoningInfo} | 累计Token(${totalTokenCount})${cacheWriteInfo}${cacheReadInfo}`)
-        if (this._maxModelTokens && maxOutputTokens && inputTokens + maxOutputTokens > this._maxModelTokens) {
-          logger.warn(`[Chatgpt][Responses] 当前 token 配置边界过紧：输入Token(${inputTokens}) + 回复上限(${maxOutputTokens}) > 总上下文(${this._maxModelTokens})。请检查锅巴中的 Responses Token 配置。`)
-        }
+      logger.info(`[Chatgpt][Responses]${this._providerName ? `[${this._providerName}]` : ''} 输入Token(${reportedInputTokens ?? '未报告'})${maxOutputTokens ? ` | 回复上限(${maxOutputTokens})` : ''} | 回答Token(${reportedOutputTokens == null ? '未报告' : answerTokens})${reasoningInfo} | 累计Token(${totalTokenCount ?? '未报告'})${cacheWriteInfo}${cacheReadInfo}`)
+      if (reportedInputTokens != null && this._maxModelTokens && maxOutputTokens && inputTokens + maxOutputTokens > this._maxModelTokens) {
+        logger.warn(`[Chatgpt][Responses] 当前 token 配置边界过紧：输入Token(${inputTokens}) + 回复上限(${maxOutputTokens}) > 总上下文(${this._maxModelTokens})。请检查锅巴中的 Responses Token 配置。`)
       }
 
       const toolCalls = this._extractToolCalls(response)

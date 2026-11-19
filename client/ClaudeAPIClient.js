@@ -139,8 +139,30 @@ export class ClaudeAPIClient extends BaseClient {
      * @see https://docs.anthropic.com/claude/reference/messages_post
      */
     let body = {}
-    if (opt.system) {
+    if (Array.isArray(opt.system)) {
       body.system = opt.system
+    } else if (opt.system) {
+      // Anthropic 的 prompt caching 必须显式声明断点：不声明，`cache_read_input_tokens`
+      // 永远为空，日志里的「缓存命中」恒为 0。
+      //
+      // 断点必须落在**稳定段末尾**：本插件的 system 后面还挂着当前时间、message_id 这类
+      // 每轮都变的内容，照 AstrBot 那样直接打在整段末尾会永远对不上。core.js 用
+      // `systemStableLength` 告诉我们稳定段到哪为止，这里据此切成两块；没传时退化为
+      // 单块并把断点打在末尾（与 AstrBot 的 `_apply_explicit_prompt_cache_breakpoints` 一致）。
+      // 低于模型最小可缓存长度时 Anthropic 会直接忽略，不产生额外费用，无需预判长度。
+      const text = String(opt.system)
+      const stableLength = Number.isInteger(opt.systemStableLength)
+        ? Math.max(0, Math.min(opt.systemStableLength, text.length))
+        : text.length
+      if (stableLength === 0) {
+        body.system = [{ type: 'text', text, cache_control: { type: 'ephemeral' } }]
+      } else {
+        body.system = [
+          { type: 'text', text: text.slice(0, stableLength), cache_control: { type: 'ephemeral' } }
+        ]
+        const dynamicPart = text.slice(stableLength)
+        if (dynamicPart) body.system.push({ type: 'text', text: dynamicPart })
+      }
     }
     body = Object.assign(body, {
       model: opt.model || this.model || 'claude-3-opus-20240229',
@@ -187,24 +209,31 @@ export class ClaudeAPIClient extends BaseClient {
       logger.error(response.error.message)
       throw new Error(response.error.type)
     }
-    const inputTokens = response.usage?.input_tokens || 0
-    const outputTokens = response.usage?.output_tokens || 0
+    // 上游没报的字段不要补 0：日志必须能区分「没上报」与「真的没花」
+    const reportedInputTokens = typeof response.usage?.input_tokens === 'number' ? response.usage.input_tokens : undefined
+    const reportedOutputTokens = typeof response.usage?.output_tokens === 'number' ? response.usage.output_tokens : undefined
+    const outputTokens = reportedOutputTokens ?? 0
     const reportedCacheReadTokens = response.usage?.cache_read_input_tokens
     const cacheReadTokens = reportedCacheReadTokens ?? 0
     const reportedCacheWriteTokens = response.usage?.cache_creation_input_tokens
     const cacheWriteTokens = reportedCacheWriteTokens ?? 0
-    const totalInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens
-    const totalTokens = totalInputTokens + outputTokens
-    const cacheHitRate = totalInputTokens > 0
+    const totalInputTokens = (reportedInputTokens ?? 0) + cacheReadTokens + cacheWriteTokens
+    const totalTokens = reportedInputTokens == null && reportedOutputTokens == null
+      ? null
+      : totalInputTokens + outputTokens
+    // 分母由 input_tokens 撑着：缺这个字段时百分比没有意义，只报命中绝对量
+    const cacheHitRate = reportedInputTokens != null && totalInputTokens > 0
       ? (cacheReadTokens / totalInputTokens) * 100
-      : 0
+      : null
     const cacheWriteInfo = reportedCacheWriteTokens == null
       ? ''
       : ` | 缓存写入(${cacheWriteTokens})`
     const cacheReadInfo = reportedCacheReadTokens == null
       ? ''
-      : ` | 缓存命中(${cacheReadTokens}, ${cacheHitRate.toFixed(1)}%)`
-    logger.info(`[Chatgpt][Claude]${this.providerName ? `[${this.providerName}]` : ''} 输入Token(${totalInputTokens})${body.max_tokens ? ` | 回复上限(${body.max_tokens})` : ''} | 回答Token(${outputTokens}) | 累计Token(${totalTokens})${cacheWriteInfo}${cacheReadInfo}`)
+      : cacheHitRate == null
+        ? ` | 缓存命中(${cacheReadTokens})`
+        : ` | 缓存命中(${cacheReadTokens}, ${cacheHitRate.toFixed(1)}%)`
+    logger.info(`[Chatgpt][Claude]${this.providerName ? `[${this.providerName}]` : ''} 输入Token(${reportedInputTokens == null ? '未报告' : totalInputTokens})${body.max_tokens ? ` | 回复上限(${body.max_tokens})` : ''} | 回答Token(${reportedOutputTokens == null ? '未报告' : outputTokens}) | 累计Token(${totalTokens ?? '未报告'})${cacheWriteInfo}${cacheReadInfo}`)
     return response
   }
 
@@ -278,6 +307,9 @@ export class ClaudeAPIClient extends BaseClient {
       parentMessageId: opt.parentMessageId || undefined
     }
     history.push(_.cloneDeep(thisMessage))
+    // 本轮群聊环境只进请求：记下当前轮在 history 里的位置，组包时插在它前面；
+    // 落库的仍是原始 thisMessage，上下文不会被下一轮当历史重放。
+    const turnMessageIndex = history.length - 1
 
     let pendingUserMessage = thisMessage
     let toolRoundCount = 0
@@ -288,6 +320,19 @@ export class ClaudeAPIClient extends BaseClient {
 
     while (true) {
       const messages = history.map(h => { return { role: h.role, content: h.content } })
+      if (opt.turnContext) {
+        // Anthropic 要求 user/assistant 交替：插一条独立 user 会变成连续两条 user，
+        // 部分中转直接 400。并进本轮 user 的第一个 text block，只改请求副本，
+        // 落库的 history 仍是原始 thisMessage。
+        const turnMessage = messages[turnMessageIndex]
+        const turnBlocks = Array.isArray(turnMessage.content)
+          ? turnMessage.content
+          : [{ type: 'text', text: turnMessage.text || '' }]
+        messages[turnMessageIndex] = {
+          role: 'user',
+          content: [{ type: 'text', text: opt.turnContext }, ...turnBlocks]
+        }
+      }
       const response = await this._createMessage(messages, opt, toolMode)
       if (response.content?.some(item => item.type === 'server_tool_use' || item.type?.endsWith('_tool_result'))) this.onToolStart()
       const idModel = crypto.randomUUID()

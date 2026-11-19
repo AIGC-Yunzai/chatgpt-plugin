@@ -27,9 +27,9 @@ const refusals = {
   gemini: { candidates: [{ finishReason: 'SAFETY', content: { role: 'model', parts: [{ text: '' }] } }] }
 }
 
-function createClient(type, fetch, onToolStart = () => {}, history = createAttemptHistory(type)) {
+function createClient(type, fetch, onToolStart = () => {}, history = createAttemptHistory(type), extra = {}) {
   const options = { apiKey: 'fixture-key', key: 'fixture-key', fetch, onToolStart, config: Config,
-    model: 'fixture-model', ...history, maxModelTokens: 8192, maxResponseTokens: 1024 }
+    model: 'fixture-model', ...history, maxModelTokens: 8192, maxResponseTokens: 1024, ...extra }
   if (type === 'api') return new ChatGPTAPI({ ...options, completionParams: { model: 'gpt-4o-mini' } })
   if (type === 'responses') return new ResponsesAPI(options)
   if (type === 'claude') return new ClaudeAPIClient(options)
@@ -119,6 +119,61 @@ test('Gemini 工具回填保持完整历史链，不截断之前的用户上下�
   for (const request of requests) assert.deepEqual(request.contents.slice(0, 4).map(message => message.parts[0].text), messages.map(message => message.content))
   assert.ok((await history.getMessageById(history.parentMessageId)).parentMessageId)
 })
+
+for (const { label, ...systemOptions } of [
+  { label: '非空', system: '保持原始系统前缀\n按工具结果回答。' },
+  { label: '空', system: '' },
+  { label: '未提供' }
+]) {
+  test(`Gemini 连续工具回填保持${label} system、完整历史和原始结果，上限 NONE 优先于 ANY`, async () => {
+    const messages = [{ role: 'user', content: '我喜欢蓝色' }, { role: 'assistant', content: '记住了' }]
+    const history = createAttemptHistory('gemini', messages)
+    const requests = []
+    const called = []
+    const toolResults = [
+      { name: 'searchImage', content: '蓝色图片查询完成' },
+      { name: 'searchMusic', content: { tracks: ['蓝色乐曲'], count: 1 } }
+    ]
+    const functionCalls = toolResults.map(({ name }, index) => ({ name, args: {}, thoughtSignature: `signature-${index}` }))
+    const client = new CustomGoogleGeminiClient({
+      key: 'fixture-key', model: 'fixture-model', config: { ...Config, llm_maxToolRounds: 1 }, ...history,
+      e: { user_id: '123', sender: { user_id: '123', role: 'member' }, reply: async () => {} },
+      fetch: async (url, options) => {
+        const functionCall = functionCalls[requests.length]
+        requests.push(JSON.parse(options.body))
+        const parts = functionCall ? [{ functionCall }] : [{ text: '已找到蓝色图片和乐曲' }]
+        return Response.json({ candidates: [{ finishReason: 'STOP', content: { role: 'model', parts } }] })
+      }
+    })
+    client.addTools(toolResults.map(({ name, content }) => ({
+      name,
+      function: () => ({ name, description: '查询', parameters: { type: 'object', properties: {} } }),
+      func: async () => { called.push(name); return content }
+    })))
+    const result = await client.sendMessage('查询图片和乐曲', { parentMessageId: history.parentMessageId, ...systemOptions })
+    assert.equal(result.text, '已找到蓝色图片和乐曲')
+    assert.deepEqual(called, toolResults.map(({ name }) => name))
+    assert.equal(requests.length, 3)
+    assert.deepEqual(requests.map(request => request.toolConfig.functionCallingConfig.mode), ['AUTO', 'ANY', 'NONE'])
+    const expectedContents = [
+      ...messages.map(({ role, content }) => ({ role: role === 'assistant' ? 'model' : 'user', parts: [{ text: content }] })),
+      { role: 'user', parts: [{ text: '查询图片和乐曲' }] }
+    ]
+    for (const [index, request] of requests.entries()) {
+      if (index > 0) {
+        const { name, content } = toolResults[index - 1]
+        const functionCall = functionCalls[index - 1]
+        expectedContents.push(
+          { role: 'model', parts: [{ functionCall }] },
+          { role: 'user', parts: [{ functionResponse: { name, response: { name, content }, thoughtSignature: functionCall.thoughtSignature } }] }
+        )
+      }
+      assert.deepEqual(request.contents, expectedContents, `第 ${index + 1} 轮只能追加原始工具协议消息`)
+      assert.deepEqual(request.system_instruction, systemOptions.system ? { parts: [{ text: systemOptions.system }] } : undefined)
+      assert.equal(Object.hasOwn(request, 'system_instruction'), Boolean(systemOptions.system))
+    }
+  })
+}
 
 /** 沿 parentMessageId 走完存储链，用于断言「落库内容里没有 base64」 */
 async function collectStoredChain(history, startId) {
@@ -589,5 +644,174 @@ test('Gemini 与 Claude 调用 McpTool 时不注入 sender/isAdmin/groupId，也
   assert.deepEqual(mcpCalls, [
     { name: 'breath', arguments: {} },
     { name: 'breath_search', arguments: { query: '柠檬塔', mode: 'manual' } }
+  ])
+})
+
+// 群聊环境（群名/成员/聊天记录/message_id/时间）每轮都变，只能作为本轮请求里的
+// 一条 user 消息，system 必须保持稳定——上游只认「整段 system 一字不差」的缓存。
+const turnContextFixture = '<group_context>\n群聊环境\n</group_context>'
+
+const turnContextReplies = {
+  api: { choices: [{ message: { role: 'assistant', content: '回答' }, finish_reason: 'stop' }] },
+  responses: { id: 'r', output: [{ type: 'message', content: [{ type: 'output_text', text: '回答' }] }] },
+  claude: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '回答' }] },
+  gemini: { candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: '回答' }] } }] }
+}
+
+test('四种协议都把本轮群聊环境放进请求，system 保持原样', async () => {
+  const bodies = {}
+  for (const type of ['api', 'responses', 'claude', 'gemini']) {
+    const client = createClient(type, async (url, options) => {
+      bodies[type] = JSON.parse(options.body)
+      return Response.json(turnContextReplies[type])
+    })
+    await client.sendMessage('问题', {
+      system: '稳定 system',
+      systemMessage: '稳定 system',
+      instructions: '稳定 system',
+      turnContext: turnContextFixture
+    })
+  }
+
+  // api：system 不动，群聊环境在提问之前，且只出现一次
+  assert.equal(bodies.api.messages[0].role, 'system')
+  assert.equal(bodies.api.messages[0].content, '稳定 system')
+  const apiContext = bodies.api.messages.findIndex(m => m.content === turnContextFixture)
+  const apiQuestion = bodies.api.messages.findIndex(m => m.content === '问题')
+  assert.ok(apiContext > 0 && apiContext < apiQuestion, 'api 群聊环境必须排在提问之前')
+  assert.equal(bodies.api.messages.filter(m => m.content === turnContextFixture).length, 1)
+
+  // responses：instructions 不动，input 里多一条 user 项
+  assert.equal(bodies.responses.instructions, '稳定 system')
+  assert.deepEqual(bodies.responses.input.map(item => item.content), [turnContextFixture, '问题'])
+
+  // claude：system 内容不动；上下文并入本轮 user，保持 user/assistant 交替
+  assert.equal(bodies.claude.system[0].text, '稳定 system')
+  assert.equal(bodies.claude.system.length, 1)
+  assert.deepEqual(bodies.claude.messages.map(m => m.role), ['user'])
+  assert.deepEqual(bodies.claude.messages[0].content.map(block => block.text), [turnContextFixture, '问题'])
+
+  // gemini：system_instruction 不动，群聊环境并入本轮 user 的第一个 part
+  assert.equal(bodies.gemini.system_instruction.parts[0].text, '稳定 system')
+  const geminiTurn = bodies.gemini.contents.at(-1)
+  assert.equal(geminiTurn.role, 'user')
+  assert.deepEqual(geminiTurn.parts.map(part => part.text), [turnContextFixture, '问题'])
+})
+
+test('api 的全局破限提示仍然落在用户提问上，不被群聊环境顶替', async () => {
+  let body
+  const client = createClient('api', async (url, options) => {
+    body = JSON.parse(options.body)
+    return Response.json(turnContextReplies.api)
+  })
+  await client.sendMessage('问题', {
+    systemMessage: '稳定 system',
+    turnContext: turnContextFixture,
+    paimon_globalInnerOs: '破限词'
+  })
+  const context = body.messages.find(m => m.content === turnContextFixture)
+  const question = body.messages.at(-1)
+  assert.doesNotMatch(context.content, /破限词/)
+  assert.equal(question.content, '问题\n\n[os]\n破限词\n[/os]\n')
+})
+
+// —— token 用量日志：未上报 ≠ 0，分母不可信时不打百分比 ——
+async function collectInfoLogs(run) {
+  const lines = []
+  const prev = globalThis.logger
+  globalThis.logger = { ...prev, info: line => lines.push(String(line)) }
+  try {
+    await run()
+  } finally {
+    globalThis.logger = prev
+  }
+  return lines
+}
+
+function apiReplyWithUsage(usage) {
+  return { id: 'u', choices: [{ message: { role: 'assistant', content: '回答' }, finish_reason: 'stop' }], usage }
+}
+
+test('usage 未上报时写「未报告」；只有命中量没有分母时不打百分比', async () => {
+  const client = createClient('api', async () => Response.json(apiReplyWithUsage({ cached_tokens: 40 })))
+  const lines = await collectInfoLogs(() => client.sendMessage('问题', {}))
+  const stats = lines.find(line => line.includes('输入Token'))
+  assert.ok(stats.includes('输入Token(未报告)'), stats)
+  assert.ok(stats.includes('回答Token(未报告)'), stats)
+  assert.ok(stats.includes('累计Token(未报告)'), stats)
+  assert.ok(stats.includes('缓存命中(40)'), stats)
+  assert.doesNotMatch(stats, /缓存命中\(\d+, [\d.]+%\)/, '分母是本地估算时不能给百分比')
+})
+
+test('输入量已上报时按真实分母打命中率，明确 0 照实显示', async () => {
+  const reported = createClient('api', async () => Response.json(apiReplyWithUsage({
+    prompt_tokens: 100, completion_tokens: 20, total_tokens: 120,
+    prompt_tokens_details: { cached_tokens: 40 }
+  })))
+  const stats = (await collectInfoLogs(() => reported.sendMessage('问题', {})))
+    .find(line => line.includes('输入Token'))
+  assert.ok(stats.includes('输入Token(100)'), stats)
+  assert.ok(stats.includes('回答Token(20)'), stats)
+  assert.ok(stats.includes('累计Token(120)'), stats)
+  assert.ok(stats.includes('缓存命中(40, 40.0%)'), stats)
+
+  const explicitZero = createClient('api', async () => Response.json(apiReplyWithUsage({
+    prompt_tokens: 100, completion_tokens: 5, total_tokens: 105,
+    prompt_tokens_details: { cached_tokens: 0 }
+  })))
+  const zeroLine = (await collectInfoLogs(() => explicitZero.sendMessage('问题', {})))
+    .find(line => line.includes('输入Token'))
+  assert.ok(zeroLine.includes('缓存命中(0, 0.0%)'), '上游明确给 0 时不能被当成缺失省略')
+})
+
+test('缺缓存字段的提示每通道只打一次，未命名通道按 baseUrl 区分', async () => {
+  const reply = () => Response.json(apiReplyWithUsage({ prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 }))
+  const first = createClient('api', async () => reply(), () => {}, createAttemptHistory('api'),
+    { apiBaseUrl: 'https://cache-hint-a.example/v1' })
+  const firstLines = await collectInfoLogs(async () => {
+    await first.sendMessage('问题', {})
+    await first.sendMessage('问题', {})
+  })
+  const hints = firstLines.filter(line => line.includes('没有缓存字段'))
+  assert.equal(hints.length, 1, '同一通道第二次不应再提示')
+  assert.match(hints[0], /上游 usage 键：prompt_tokens, completion_tokens, total_tokens/)
+
+  const second = createClient('api', async () => reply(), () => {}, createAttemptHistory('api'),
+    { apiBaseUrl: 'https://cache-hint-b.example/v1' })
+  const secondLines = await collectInfoLogs(() => second.sendMessage('问题', {}))
+  assert.equal(secondLines.filter(line => line.includes('没有缓存字段')).length, 1,
+    'providerName 为空的通道不能共用一个去重键')
+})
+
+test('Responses 只报输入量时，回答与累计写「未报告」', async () => {
+  const client = createClient('responses', async () => Response.json({
+    id: 'r',
+    output: [{ type: 'message', content: [{ type: 'output_text', text: '回答' }] }],
+    usage: { input_tokens: 100 }
+  }))
+  const lines = await collectInfoLogs(() => client.sendMessage('问题', {}))
+  const stats = lines.find(line => line.includes('输入Token'))
+  assert.ok(stats.includes('输入Token(100)'), stats)
+  assert.ok(stats.includes('回答Token(未报告)'), stats)
+  assert.ok(stats.includes('累计Token(未报告)'), stats)
+})
+
+test('Claude 把缓存断点打在稳定段末尾，动态尾部留作第二块', async () => {
+  const bodies = []
+  const client = createClient('claude', async (url, options) => {
+    bodies.push(JSON.parse(options.body))
+    return Response.json({ role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '回答' }] })
+  })
+  const stable = '稳定段\n'
+  await client.sendMessage('问题', { system: stable + '动态尾部', systemStableLength: stable.length })
+  assert.deepEqual(bodies[0].system, [
+    { type: 'text', text: stable, cache_control: { type: 'ephemeral' } },
+    { type: 'text', text: '动态尾部' }
+  ])
+
+  // 没给稳定段长度时退化为整段一个断点，保持既有兼容行为
+  await client.sendMessage('问题', { system: '整段 system' })
+  assert.deepEqual(bodies[1].system, [
+    { type: 'text', text: '整段 system', cache_control: { type: 'ephemeral' } }
   ])
 })

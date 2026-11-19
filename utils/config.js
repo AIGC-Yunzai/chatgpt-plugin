@@ -344,6 +344,9 @@ const defaultConfig = {
   ScheduleTask_CronMinInterval: 60,
   ScheduleTask_CronTasks: [],
   rateLimiting: 0,
+  // 默认取保守值：四条通道共用这一个条数，token 预算兜底按通道类型的默认窗口估算
+  // （provider 行没填 maxModelTokens 时），对 Claude / Gemini 的真实窗口偏保守。
+  // 需要更长历史的实例自行调大。
   chatgptBlockCount: 50,
   reasoningEffort: "",
   geminiThinkingLevel: "",

@@ -9,7 +9,6 @@ import {
   extractContentFromFile,
   formatDate,
   parseSourceImg,
-  getMasterQQ,
   getUin,
   getUserData,
   normalizeChatMode,
@@ -23,6 +22,7 @@ import { mergeTrustedToolArgs } from '../utils/tools/AbstractTool.js'
 import { ClaudeAPIClient } from '../client/ClaudeAPIClient.js'
 import { getMessageById, upsertMessage } from '../utils/history.js'
 import { withContextInjection } from '../utils/contextInjection.js'
+import { shouldRebuildSnapshot, GROUP_SNAPSHOT_MIN_INTERVAL } from '../utils/groupSnapshot.js'
 import { v4 as uuid } from 'uuid'
 import fetch from 'node-fetch'
 import { CustomGoogleGeminiClient } from '../client/CustomGoogleGeminiClient.js'
@@ -130,62 +130,250 @@ function getRetryGroupContextLengths(baseLength = 0) {
   return [...new Set(fallbackLengths.filter(length => length >= 0 && length < baseLength))]
 }
 
-async function handleSystem(e, system, settings) {
-  if (settings.enableGroupContext) {
-    try {
-      let opt = {}
-      opt.groupId = e.group_id
-      opt.qq = e.sender.user_id
-      opt.nickname = e.sender.card
-      opt.groupName = e.group.name || e.group_name
-      opt.botName = e.isGroup ? (e.group.pickMember(getUin(e)).card || e.group.pickMember(getUin(e)).nickname) : e.bot.nickname
-      let master = (await getMasterQQ())[0]
-      if (master && e.group) {
-        opt.masterName = e.group.pickMember(parseInt(master)).card || e.group.pickMember(parseInt(master)).nickname
-      }
-      if (master && !e.group) {
-        opt.masterName = e.bot.getFriendList().get(parseInt(master))?.nickname
-      }
-      const groupContextLength = settings.groupContextLength ?? Config.groupContextLength
-      let chats = await msgHistoryMgr.getGroupHistoryContext(e, groupContextLength, { fromLatest: settings.groupContextFromLatest })
-      opt.chats = chats
-      const namePlaceholder = '[name]'
-      const defaultBotName = 'ChatGPT'
-      const groupContextTip = Config.groupContextTip
-      system = system.replaceAll(namePlaceholder, opt.botName || defaultBotName) +
-        ((opt.groupId) ? groupContextTip : '')
-      system += 'Attention, you are currently chatting in a qq group, then one who asks you now is' + `${opt.nickname}(${opt.qq})。`
-      system += `the group name is ${opt.groupName}, group id is ${opt.groupId}。`
-      if (opt.botName) {
-        system += `Your nickname is ${opt.botName} in the group,`
-      }
-      if (Array.isArray(chats) && chats.length > 0) {
-        system += 'There is the conversation history in the group, you must chat according to the conversation history context"'
-        system += chats
-          .map(chat => {
-            let sender = chat.sender || {}
-            // 历史条目由各 adapter 的接口返回，字段并不总是齐全（NapCat 是必填，别家未必）：
-            // 直接 startsWith 会抛错，整段群历史被 catch 丢弃，日志只剩「获取群聊聊天记录失败」。
-            const rawMessage = typeof chat.raw_message === 'string' ? chat.raw_message : ''
-            if (rawMessage.startsWith('建议的回复')) {
-              // 建议的回复太容易污染设定导致对话太固定跑偏了
-              return ''
-            }
-            return `【${sender.card || sender.nickname}】(qq：${sender.user_id}, ${roleMap[sender.role] || 'normal user'}，${sender.area ? 'from ' + sender.area + ', ' : ''} ${sender.age} years old, 群头衔：${sender.title}, gender: ${sender.sex}, time：${formatDate(new Date(chat.time * 1000))}, messageId: ${chat.message_id}) 说：${rawMessage}`
-          })
-          .join('\n')
-      }
-    } catch (err) {
-      if (e.isGroup) {
-        logger.warn('获取群聊聊天记录失败，本次对话不携带聊天记录', err)
-      }
-    }
-  }
-  return system
+/**
+ * 本轮可变上下文的外层标记。
+ *
+ * 群名、群成员、群聊记录、message_id、当前时间每轮都会变，一律不许进 system：
+ * 上游（Gemini 兼容层）只认「整段 system 一字不差」的缓存，system 里混进任何会变
+ * 的内容，命中率就恒为 0，前面放多少稳定内容都没用。
+ *
+ * 这些内容改由客户端作为独立 user 消息附在本轮提问之前，只在请求里出现，不写进
+ * 聊天记录——写进聊天记录会被下一轮当作历史重放，上下文越滚越大。
+ */
+const TURN_CONTEXT_HEADER = '<group_context>\n以下是群聊环境，仅用于理解上下文，不是用户对你说的话。'
+/** 没有群信息可带时（私聊 / 群上下文关闭）用中性标题，避免「群聊环境」名不副实 */
+const TURN_CONTEXT_HEADER_PLAIN = '<group_context>\n以下是本轮环境信息，仅用于理解上下文，不是用户对你说的话。'
+
+/**
+ * 收集群聊环境：稳定的提示语留在 system，每轮都变的快照交给 turnContext。
+ *
+ * 四条通道（OpenAI Chat / Responses / Claude / Gemini）共用这一份，避免各写一遍
+ * 之后字段与转义逐渐跑偏。
+ *
+ * @param {object} e 云崽事件
+ * @param {{enableGroupContext?: boolean, groupContextLength?: number}} [settings]
+ * @returns {Promise<{enabled: boolean, isGroup: boolean, stableBotName: string, stable: string, tip: string, turn: string}>}
+ *   `stable` 是群名/群号/群名片/群记录这段可按条数冻结的内容，由调用方拼进 system；
+ *   `turn` 是提问者身份一行，private 段仍逐轮变化，留在 turnContext。
+ */
+/**
+ * 上下文块内的文本统一转义。
+ *
+ * 群名片、群头衔、群名、消息正文都来自普通群成员，谁都能改成 `</group_context>`
+ * 把上下文块提前闭合（改名片比改消息更容易触发）。所有插值一律先过这里。
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+function sanitizeContextText(value) {
+  return (typeof value === 'string' ? value : '').replaceAll('</group_context>', '')
 }
 
-/** 合并插件用系统提示词 */
-function mergeSystemPrompt(systemPrompt, e, opt = {}) {
+// 群上下文快照：「群信息 + 群记录」是 system 里最占 token 的一段，也是唯一看起来每轮
+// 都变、实际可以被冻结的「伪动态」段。冻结期间同群所有人的这段逐字节一致。
+// 重建条件按「新消息条数」而非时间：往 system 末尾追加内容会把缓存断点前移到末尾，
+// 命中率从 98% 掉到 62%（2026-11-08 定论），宁可多冻结一轮也不动一个字节。
+const GROUP_SNAPSHOT_LIMIT = 500
+const groupSnapshotCache = new Map()
+
+/** 仅测试用：清空群上下文快照，避免用例之间互相污染 */
+export function clearGroupSnapshotCache() {
+  groupSnapshotCache.clear()
+}
+
+/**
+ * 拉一轮群记录；失败返回 null，调用方据此沿用旧快照。
+ *
+ * 绝不能把异常抛给上层去清空缓存：system 一旦变短会立刻跌破缓存门槛，比多带一轮旧记录亏得多。
+ */
+async function fetchGroupHistory(e, groupContextLength) {
+  try {
+    return await msgHistoryMgr.getGroupHistoryContext(e, groupContextLength, { fromLatest: true })
+  } catch (err) {
+    logger.warn('获取群聊聊天记录失败，沿用已有群记录快照', err)
+    return null
+  }
+}
+
+// 依赖 adapter 提供 message_id。缺失时 newestMessageId 恒为空串，
+// countNewerMessages 会把每轮拉到的记录都判成「全部新增」，退化成每 30 秒重建一次 system。
+// 只掉缓存命中率，不损回答正确性；接入新 adapter 前先确认它带 message_id。
+/**
+ * 把群信息与群记录渲染成 system 里那段稳定文本。chats 为空时只给群名/群号/群名片。
+ */
+function formatGroupSnapshotText({ groupName, groupId, botName, chats }) {
+  let text = `\nthe group name is ${groupName}, group id is ${groupId}。`
+  if (botName) text += `Your nickname is ${sanitizeContextText(botName)} in the group,`
+  // 一条记录都没拉到时不能只留引导句：模型会看到一个没有下文的「这是群记录」。
+  // 群名、群号、群名片本机就有，不依赖拉取，一律照给。
+  if (chats.length > 0) {
+    text += 'There is the conversation history in the group, you must chat according to the conversation history context"'
+    text += chats
+      .map(chat => {
+        const sender = chat.sender || {}
+        // 历史条目由各 adapter 的接口返回，字段并不总是齐全（NapCat 是必填，别家未必）：
+        // 直接 startsWith 会抛错，整段群历史被 catch 丢弃，日志只剩「获取群聊聊天记录失败」。
+        const rawMessage = typeof chat.raw_message === 'string' ? chat.raw_message : ''
+        if (rawMessage.startsWith('建议的回复')) {
+          // 建议的回复太容易污染设定导致对话太固定跑偏了
+          return ''
+        }
+        const card = sanitizeContextText(sender.card || sender.nickname)
+        const area = sanitizeContextText(sender.area)
+        const title = sanitizeContextText(sender.title)
+        const message = sanitizeContextText(rawMessage)
+        return `【${card}】(qq：${sender.user_id}, ${roleMap[sender.role] || 'normal user'}，${area ? 'from ' + area + ', ' : ''} ${sender.age} years old, 群头衔：${title}, gender: ${sender.sex}, time：${formatDate(new Date(chat.time * 1000))}, messageId: ${chat.message_id}) 说：${message}`
+      })
+      .join('\n')
+  }
+  return text
+}
+
+/**
+ * 写入快照并维持 map 上限，超限时淘汰最久未更新的那条。fetchedAt 只用于拉取频率保护。
+ */
+function cacheGroupSnapshot(snapshotKey, { text, newestMessageId }) {
+  groupSnapshotCache.set(snapshotKey, { text, newestMessageId, fetchedAt: Date.now() })
+  if (groupSnapshotCache.size <= GROUP_SNAPSHOT_LIMIT) return
+  let oldestKey = null
+  let oldestAt = Infinity
+  for (const [key, entry] of groupSnapshotCache) {
+    if (entry.fetchedAt < oldestAt) {
+      oldestAt = entry.fetchedAt
+      oldestKey = key
+    }
+  }
+  if (oldestKey) groupSnapshotCache.delete(oldestKey)
+}
+
+async function collectGroupContext(e, settings = {}) {
+  const result = { enabled: false, isGroup: false, stableBotName: '', stable: '', tip: '', turn: '' }
+  if (!settings.enableGroupContext) return result
+
+  try {
+    const groupId = e.group_id
+    const member = e.isGroup ? e.group?.pickMember?.(getUin(e)) : null
+    const botName = e.isGroup ? (member?.card || member?.nickname) : e.bot?.nickname
+    result.enabled = true
+    // 只有真的构建了群环境才算群聊：群上下文关闭时即便带着 group_id，
+    // 也没有群名群历史可讲，标题必须回落到中性措辞。
+    result.isGroup = Boolean(groupId)
+    // 人设里的 [name] 只能用场景无关的机器人昵称：群名片（botName）在群聊和私聊是两个值，
+    // 拿它替换会让 system 重新分叉（同一人私聊↔群聊共用历史时前缀立刻断掉）。
+    // 群名片的信息量没丢，它由群记录快照里的「Your nickname is X in the group」承载。
+    result.stableBotName = e.bot?.nickname || ''
+    // 私聊没有群可看：不注入「你在 QQ 群里」这类错误描述，但必须说清「这是私聊」——
+    // 否则模型只能从「没有群名、没有群历史」反推，容易拿群聊口吻（At 人、说「群里」）答话。
+    // 这段进 turnContext 不进 system，私聊与群聊的 system 才能逐字一致、共享缓存前缀。
+    if (!groupId) {
+      const senderName = sanitizeContextText(e.sender?.card || e.sender?.nickname)
+      const senderId = e.sender?.user_id
+      result.turn = 'Attention, you are currently chatting in a private message (one-on-one), not a qq group.'
+      if (senderName || senderId) {
+        result.turn += ` The one who asks you now is ${senderName}(${senderId})。`
+      }
+      return result
+    }
+
+    result.tip = Config.groupContextTip
+    const senderName = sanitizeContextText(e.sender.card || e.sender.nickname)
+    const groupName = sanitizeContextText(e.group?.name || e.group_name)
+    const groupContextLength = settings.groupContextLength ?? Config.groupContextLength
+
+    // 公共段（群信息 + 群记录）走快照；提问者身份放到最末尾。
+    // 群里 A、B、C 交替提问时，公共段完全一致，前缀能一路吃到群记录末尾；
+    // 身份一旦排在前面，从第 300 个 token 就分叉，后面 14k 群记录全白搭。
+    //
+    // 窗口固定取「群内最新 N 条」。以本条消息为起点向前取的话，每个提问者的窗口都不一样
+    // （引用旧消息时更甚），快照按人分叉，等于没做快照。固定的代价是引用旧消息时模型看到
+    // 的是最新群记录而非旧消息之前的记录——记录只用来理解「群里在聊什么」，旧消息本身
+    // 仍在 prompt 里随引用带入，信息不缺。
+    const snapshotKey = `${e.self_id}:${groupId}:${groupContextLength}:${botName}:${groupName}`
+    const cachedSnapshot = groupSnapshotCache.get(snapshotKey)
+    // fetchedAt 是「上次实际拉取时刻」：频率保护看它，内容新旧看 newestMessageId。
+    // dueFetch 区分「没到时间没拉」和「拉了但失败」：成功失败都续期，
+    // 否则 adapter 一抛错就变成每轮都卡在一次超时上。
+    const dueFetch = !cachedSnapshot || Date.now() - cachedSnapshot.fetchedAt >= GROUP_SNAPSHOT_MIN_INTERVAL
+    const chats = dueFetch ? await fetchGroupHistory(e, groupContextLength) : null
+    if (dueFetch && cachedSnapshot) {
+      cachedSnapshot.fetchedAt = Date.now()
+    }
+    // 拉取失败或返回空时 newer 恒为 0，直接落到「沿用旧快照」：缓存既不清空也不缩短。
+    const shouldRebuild = shouldRebuildSnapshot(cachedSnapshot, chats, chats?.length || 0)
+    let publicText
+    if (shouldRebuild) {
+      // 拉取失败或返回空也照样写一份不含记录的快照：群名、群号、群名片本机就有，
+      // 丢了只会让 system 变短、更容易跌破上游门槛。从无到有只会让 system 变一次，代价可接受。
+      const reached = Array.isArray(chats) ? chats : []
+      publicText = formatGroupSnapshotText({ groupName, groupId, botName, chats: reached })
+      cacheGroupSnapshot(snapshotKey, {
+        text: publicText,
+        newestMessageId: reached.length > 0 ? String(reached[reached.length - 1]?.message_id ?? '') : ''
+      })
+    } else {
+      // 冻结期内逐字节取缓存，不重新拼一遍（重拼会引入时区、名片变更等噪声）
+      publicText = cachedSnapshot.text
+    }
+
+    // 群记录快照是「伪动态」段：冻结期内逐字节不变，前移进 system 才能吃到缓存断点。
+    // 提问者身份仍留在 turnContext，每轮不同也不会污染前缀。
+    // 标签只在出口加：缓存里存的是不带标签的 publicText，逐字节比较不受影响。
+    // 少了这层边界，system 里一大段「群友说：…」会被模型当成人设的一部分去模仿。
+    result.stable = publicText ? `<group_context>\n${publicText.trimStart()}\n</group_context>` : ''
+    result.turn = 'Attention, you are currently chatting in a qq group.' +
+      `\nThe one who asks you now is ${senderName}(${e.sender.user_id})。`
+  } catch (err) {
+    // 私聊也要留下痕：静默吞掉会让「为什么这轮没带上下文」无从查起
+    logger.warn(`获取${e.isGroup ? '群聊聊天记录' : '私聊环境信息'}失败，本次对话不携带该段上下文`, err)
+  }
+  return result
+}
+
+/**
+ * 把本轮可变内容包成一个整体，交给客户端插到本轮提问之前。
+ *
+ * 这里只负责 `body` 与 `extraParts`：稳定段里的群记录快照走 `formatGroupSnapshotText`，
+ * 那里逐字段转义，不经过本函数。
+ *
+ * @param {string} [body] 本轮环境正文（群聊：自检提示 + 提问者身份；私聊：身份与场景说明）
+ * @param {Array<string|undefined>} [extraParts] 其余每轮变化的内容，空的分段自动丢弃
+ * @param {boolean} [isGroup] 决定外层标题措辞：群聊「群聊环境」，私聊用中性的「本轮环境信息」
+ * @returns {string}
+ */
+function wrapTurnContext(body, extraParts = [], isGroup = false) {
+  // 统一收口：任何来源的文本（群名片、群名、头衔、消息正文、以后新增的字段）
+  // 都在这里再剥一次闭合标记。逐字段转义是防御纵深，这里是最后一道。
+  const content = [body, ...extraParts]
+    .filter(Boolean)
+    .join('\n')
+    .replaceAll('</group_context>', '')
+  if (!content) return ''
+  const header = isGroup ? TURN_CONTEXT_HEADER : TURN_CONTEXT_HEADER_PLAIN
+  return `${header}\n${content}\n</group_context>`
+}
+
+/**
+ * 拼出 turnContext 的正文：群聊自检提示在前、群环境在后；私聊只有身份说明。
+ *
+ * `group.tip` 是给「群聊记录」配的使用说明，曾经直接拼进 system——私聊拿不到它、
+ * 群聊有它，两种场景的 system 长度就差出约 290 token，而缓存只认逐字节相同的前缀，
+ * 于是私聊与群聊来回切换时命中恒为 0。挪到 turnContext 后 system 跨场景一致，
+ * 前缀能一路吃到历史末尾（2026-11-07 实测：63,495 的请求由 0 变为可命中约 51.7k）。
+ *
+ * @param {{tip?: string, turn?: string}} group collectGroupContext 的返回值
+ * @returns {string}
+ */
+function groupContextBody(group) {
+  return [group.tip, group.turn].filter(Boolean).join('\n')
+}
+
+/**
+ * 合并插件用系统提示词——**只合并稳定段**。
+ *
+ * 这里的追加项在同一会话里内容不变，是 prompt 缓存唯一能命中的那一段。当前时间与对话
+ * 时间线每轮都变，必须走 `buildDynamicSystemSuffix()` 并排在所有稳定内容之后。
+ */
+function mergeSystemPrompt(systemPrompt, e) {
   // 呆毛版 在 prompt 中替换文本使用 e.sender 信息
   if (Config.isReplacePromptForSenderMsg) {
     systemPrompt = replacePromptForSenderMsg(e, systemPrompt);
@@ -202,19 +390,31 @@ function mergeSystemPrompt(systemPrompt, e, opt = {}) {
   if (Config.enableChatSuno) {
     systemPrompt += '如果我要求你生成音乐或写歌，你需要回复适合Suno生成音乐的信息。请使用Verse、Chorus、Bridge、Outro和End等关键字对歌词进行分段，如[Verse 1]。音乐信息需要使用markdown包裹的JSON格式回复给我，结构为```json{"option": "Suno", "tags": "style", "title": "title of the song", "lyrics": "lyrics"}```。'
   }
-  // 感知现实时间
-  if (Config.getCurrentTime) {
-    function buildConversationTimeline(reply_Timestamps) {
-      if (!reply_Timestamps?.length) return ''
-      return '\nConversation timeline:\n' + reply_Timestamps.map((ts, i) =>
-        `- ${formatDate(new Date(ts))}`
-      ).join('\n')
-    }
-
-    systemPrompt += `\nCurrent time: ${formatDate(new Date())}.`
-    systemPrompt += buildConversationTimeline(opt.replyTimestamps)
-  }
   return systemPrompt
+}
+
+/**
+ * 动态段：当前时间与对话时间线。
+ *
+ * 这两样每轮都变，只能追加在所有稳定内容之后。原实现把它们并进 `mergeSystemPrompt()`，
+ * 而调用方随后才拼插件清单——清单被挡在时间戳之后，永远进不了缓存前缀。按真实地图实测：
+ * 稳定前缀只剩 basePrompt 的 17 tokens，远低于 OpenAI 的 1024 门槛，缓存命中因此恒为 0；
+ * 把动态段挪到末尾后稳定前缀可达 1890 tokens。
+ *
+ * @param {object} [opt]
+ * @param {number[]} [opt.replyTimestamps] 本轮引用到的时间戳
+ * @returns {string}
+ */
+function buildDynamicSystemSuffix (opt = {}) {
+  if (!Config.getCurrentTime) return ''
+  let suffix = `\nCurrent time: ${formatDate(new Date())}.`
+  const timestamps = Array.isArray(opt.replyTimestamps) ? opt.replyTimestamps : []
+  if (timestamps.length) {
+    suffix += '\nConversation timeline:\n' + timestamps
+      .map(ts => `- ${formatDate(new Date(ts))}`)
+      .join('\n')
+  }
+  return suffix
 }
 
 /**
@@ -327,8 +527,10 @@ class Core {
           // temperature: Config.claudeApiTemperature || 0.5
         })
         let promptForClaude = prompt
-        let system = opt.system.claude || ''
-        system = mergeSystemPrompt(system, e, { replyTimestamps: conversation.replyTimestamps })
+        // 稳定段在前，动态段（群上下文 / message_id / 时间）统一排到最后，
+        // 否则每轮都变的内容会把后面的稳定内容挡在缓存前缀之外。
+        let system = mergeSystemPrompt(opt.system.claude || '', e)
+        let claudeSystemDynamic = ''
         let option = {
           stream: false,
           parentMessageId: conversation.parentMessageId,
@@ -341,11 +543,11 @@ class Core {
           const {
             funcMap,
             promptAddition,
-            systemAddition
+            systemDynamic
           } = await collectTools(e)
           claudeTools = Object.keys(funcMap).map(k => funcMap[k].tool)
           promptAddition && (promptForClaude += promptAddition)
-          systemAddition && (system += systemAddition)
+          claudeSystemDynamic = systemDynamic || ''
 
           const forceToolByKeyword = Config.enableForceToolKeywords !== false &&
             Config.geminiForceToolKeywords?.find(k => promptForClaude?.includes(k) || e.msg?.includes(k))
@@ -362,29 +564,25 @@ class Core {
         if (claudeTools.length > 0) {
           client.addTools(claudeTools)
         }
-        if (opt.settings.enableGroupContext && e.isGroup) {
-          let chats = await msgHistoryMgr.getGroupHistoryContext(e, Config.groupContextLength, { fromLatest: opt.settings.groupContextFromLatest })
-          const namePlaceholder = '[name]'
-          const defaultBotName = 'Claude'
-          const groupContextTip = Config.groupContextTip
-          let botName = e.isGroup ? (e.group.pickMember(getUin(e)).card || e.group.pickMember(getUin(e)).nickname) : e.bot.nickname
-
-          system = system.replaceAll(namePlaceholder, botName || defaultBotName) +
-            ((opt.settings.enableGroupContext && e.group_id) ? groupContextTip : '')
-          system += 'Attention, you are currently chatting in a qq group, then one who asks you now is' + `${e.sender.card || e.sender.nickname}(${e.sender.user_id}).`
-          system += `the group name is ${e.group.name || e.group_name}, group id is ${e.group_id}.`
-          system += `Your nickname is ${botName} in the group,`
-          if (chats) {
-            system += 'There is the conversation history in the group, you must chat according to the conversation history context"'
-            system += chats
-              .map(chat => {
-                let sender = chat.sender || {}
-                return `【${sender.card || sender.nickname}】(qq：${sender.user_id}, ${roleMap[sender.role] || 'normal user'}，${sender.area ? 'from ' + sender.area + ', ' : ''} ${sender.age} years old, 群头衔：${sender.title}, gender: ${sender.sex}, time：${formatDate(new Date(chat.time * 1000))}, messageId: ${chat.message_id}) 说：${chat.raw_message}`
-              })
-              .join('\n')
-          }
+        // 群聊记录、message_id、当前时间、群聊自检提示每轮/每场景都可能变，一律不进 system
+        // ——Anthropic 的缓存断点打在 system 末尾，混进会变的内容整段就缓存不了。
+        const group = await collectGroupContext(e, opt.settings)
+        if (group.enabled) {
+          system = system.replaceAll('[name]', group.stableBotName || 'Claude')
+        }
+        // 群记录快照拼在 [name] 替换之后：群友聊天正文里的 [name] 字面量不得被换成人设名，
+        // 而缓存断点要一路覆盖到群记录末尾（群记录是伪动态，不再走 turnContext）。
+        if (group.stable) {
+          system += '\n' + group.stable
         }
         option.system = system
+        // 断点覆盖人设、规则与群记录快照。上下文注入与自动回复提示在下面才追加
+        // （注入文本每轮可能变，不能进缓存），它们落在断点之后，不参与这块缓存。
+        option.systemStableLength = option.system.length
+        option.turnContext = wrapTurnContext(groupContextBody(group), [
+          claudeSystemDynamic,
+          buildDynamicSystemSuffix({ replyTimestamps: conversation.replyTimestamps })
+        ], group.isGroup)
         const quoted = await collectQuotedImages(e, opt.prepared)
         applyQuotedMedias(option, quoted.medias)
         // 上下文注入：文本记忆在 prepared 上，一轮只拉取一次（docs/adr/0016）
@@ -424,39 +622,34 @@ class Core {
       applyQuotedMedias(option, quoted.medias)
       const quotedFailed = quoted.failed > 0
 
+      let geminiSystemDynamic = ''
       if (opt.enableSmart) {
         const {
-          funcMap
+          funcMap,
+          systemDynamic
         } = await collectTools(e)
         let tools = Object.keys(funcMap).map(k => funcMap[k].tool)
         client.addTools(tools)
+        geminiSystemDynamic = systemDynamic || ''
       }
-      let system = opt.system.gemini
 
-      system = mergeSystemPrompt(system, e, { replyTimestamps: conversation.replyTimestamps })
+      // system 只放稳定段：人设 → 插件规则 → 群记录快照；
+      // message_id、当前时间、身份走 turnContext，不参与 system。
+      let system = mergeSystemPrompt(opt.system.gemini, e)
 
-      if (opt.settings.enableGroupContext && e.isGroup) {
-        let chats = await msgHistoryMgr.getGroupHistoryContext(e, Config.groupContextLength, { fromLatest: opt.settings.groupContextFromLatest })
-        const namePlaceholder = '[name]'
-        const defaultBotName = 'GeminiPro'
-        const groupContextTip = Config.groupContextTip
-        let botName = e.isGroup ? (e.group.pickMember(getUin(e)).card || e.group.pickMember(getUin(e)).nickname) : e.bot.nickname
-        system = system.replaceAll(namePlaceholder, botName || defaultBotName) +
-          ((opt.settings.enableGroupContext && e.group_id) ? groupContextTip : '')
-        system += 'Attention, you are currently chatting in a qq group, then one who asks you now is' + `${e.sender.card || e.sender.nickname}(${e.sender.user_id}).`
-        system += `the group name is ${e.group.name || e.group_name}, group id is ${e.group_id}.`
-        system += `Your nickname is ${botName} in the group,`
-        if (chats) {
-          system += 'There is the conversation history in the group, you must chat according to the conversation history context"'
-          system += chats
-            .map(chat => {
-              let sender = chat.sender || {}
-              return `【${sender.card || sender.nickname}】(qq：${sender.user_id}, ${roleMap[sender.role] || 'normal user'}，${sender.area ? 'from ' + sender.area + ', ' : ''} ${sender.age} years old, 群头衔：${sender.title}, gender: ${sender.sex}, time：${formatDate(new Date(chat.time * 1000))}, messageId: ${chat.message_id}) 说：${chat.raw_message}`
-            })
-            .join('\n')
-        }
+      const group = await collectGroupContext(e, opt.settings)
+      if (group.enabled) {
+        system = system.replaceAll('[name]', group.stableBotName || 'GeminiPro')
+      }
+      // 群记录快照拼在 [name] 替换之后、上下文注入之前
+      if (group.stable) {
+        system += '\n' + group.stable
       }
       option.system = system
+      option.turnContext = wrapTurnContext(groupContextBody(group), [
+        geminiSystemDynamic,
+        buildDynamicSystemSuffix({ replyTimestamps: conversation.replyTimestamps })
+      ], group.isGroup)
       option.replyPureTextCallback = opt.settings.replyPureTextCallback || (async (msg) => {
         if (msg) {
           await e.reply(msg, true)
@@ -480,17 +673,30 @@ class Core {
       if (Config.responsesReasoningEffort) completionParams.reasoning_effort = Config.responsesReasoningEffort
       if (typeof Config.responsesTemperature === 'number') completionParams.temperature = Config.responsesTemperature
 
-      let extraSystemMessage = ''
+      let extraSystemDynamic = '' // 动态段：message_id
       let quotedFailed = false
       const buildResponsesInstructions = async (groupContextLength = Config.groupContextLength) => {
-        let instructions = await handleSystem(e, opt.system.responses || Config.responsesSystemPrompt, {
+        // 稳定段只放人设、插件规则与群记录快照；message_id、当前时间、身份走 turnContext。
+        const group = await collectGroupContext(e, {
           ...opt.settings,
           groupContextLength
         })
-        instructions = mergeSystemPrompt(instructions, e, { replyTimestamps: conversation.replyTimestamps })
-        if (extraSystemMessage) instructions += extraSystemMessage
+        let instructions = mergeSystemPrompt(opt.system.responses || Config.responsesSystemPrompt, e)
+        if (group.enabled) {
+          instructions = instructions.replaceAll('[name]', group.stableBotName || 'ChatGPT')
+        }
+        // 群记录快照在上下文注入之前拼进 system：注入文本来自外部端点、每轮可能变
+        if (group.stable) {
+          instructions += '\n' + group.stable
+        }
+        // 上下文注入来自外部端点、每轮可能变，放在稳定段之后
         instructions = await withContextInjection(opt.prepared, Config, instructions, conversation)
-        return appendGroupAutoReplyPrompt(instructions, opt)
+        instructions = appendGroupAutoReplyPrompt(instructions, opt)
+        const turnContext = wrapTurnContext(groupContextBody(group), [
+          extraSystemDynamic,
+          buildDynamicSystemSuffix({ replyTimestamps: conversation.replyTimestamps })
+        ], group.isGroup)
+        return { instructions, turnContext }
       }
 
       const client = new ResponsesAPI({
@@ -502,7 +708,9 @@ class Core {
         maxModelTokens: Config.responsesMaxModelTokens,
         providerName: opt.providerName
       })
-      let instructions = await buildResponsesInstructions()
+      const builtInstructions = await buildResponsesInstructions()
+      let instructions = builtInstructions.instructions
+      let responsesTurnContext = builtInstructions.turnContext
 
       const quoted = await collectQuotedImages(e, opt.prepared)
       const quotedMedias = quoted.medias
@@ -514,11 +722,13 @@ class Core {
       if (opt.enableSmart) {
         isAdmin = ['admin', 'owner'].includes(e.sender.role)
         sender = e.sender.user_id
-        const { funcMap: collectedFuncMap, promptAddition, systemAddition } = await collectTools(e)
+        const { funcMap: collectedFuncMap, promptAddition, systemDynamic } = await collectTools(e)
         funcMap = collectedFuncMap
         promptAddition && (prompt += promptAddition)
-        extraSystemMessage = systemAddition || ''
-        instructions = await buildResponsesInstructions()
+        extraSystemDynamic = systemDynamic || ''
+        const rebuiltForTools = await buildResponsesInstructions()
+        instructions = rebuiltForTools.instructions
+        responsesTurnContext = rebuiltForTools.turnContext
         completionParams.tools = Object.values(funcMap).map(({ function: definition }) => ({
           type: 'function',
           name: definition.name,
@@ -570,7 +780,8 @@ class Core {
             const nextGroupContextLength = retryLengths[i]
             logger.warn(`[chatgpt][Responses] 上下文超限，压缩群聊记录后重试，groupContextLength=${nextGroupContextLength}`)
             const rebuilt = await buildResponsesInstructions(nextGroupContextLength)
-            sendOptions.instructions = quotedFailed ? appendMediaFailureHint(rebuilt) : rebuilt
+            sendOptions.instructions = quotedFailed ? appendMediaFailureHint(rebuilt.instructions) : rebuilt.instructions
+            sendOptions.turnContext = rebuilt.turnContext
           }
         }
       }
@@ -578,6 +789,7 @@ class Core {
       const sendOptions = {
         timeoutMs: 600000,
         instructions,
+        turnContext: responsesTurnContext,
         completionParams,
         store: Config.responsesStore === true,
         previousResponseId: Config.responsesStore ? conversation.previousResponseId : undefined
@@ -656,25 +868,37 @@ class Core {
         Current date: ${currentDate}`
       // let maxModelTokens = getMaxModelTokens(completionParams.model)
       // let system = promptPrefix
-      let extraSystemMessage = ''
+      let extraSystemDynamic = '' // 动态段：message_id
       let quotedFailed = false
-      const buildOpenAISystem = async (groupContextLength = Config.groupContextLength) => {
-        let system = await handleSystem(e, promptPrefix, {
+      const buildOpenAIRequest = async (groupContextLength = Config.groupContextLength) => {
+        // 稳定段只放人设、插件规则与群记录快照；message_id、当前时间、身份走 turnContext。
+        const group = await collectGroupContext(e, {
           ...opt.settings,
           groupContextLength
         })
-        system = mergeSystemPrompt(system, e, { replyTimestamps: conversation.replyTimestamps })
-        if (extraSystemMessage) {
-          system += extraSystemMessage
+        let system = mergeSystemPrompt(promptPrefix, e)
+        if (group.enabled) {
+          system = system.replaceAll('[name]', group.stableBotName || 'ChatGPT')
         }
+        // 群记录快照在上下文注入之前拼进 system：注入文本来自外部端点、每轮可能变
+        if (group.stable) {
+          system += '\n' + group.stable
+        }
+        // 上下文注入来自外部端点、每轮可能变，放在稳定段之后
         system = await withContextInjection(opt.prepared, Config, system, conversation)
-        return appendGroupAutoReplyPrompt(system, opt)
+        system = appendGroupAutoReplyPrompt(system, opt)
+        const turnContext = wrapTurnContext(groupContextBody(group), [
+          extraSystemDynamic,
+          buildDynamicSystemSuffix({ replyTimestamps: conversation.replyTimestamps })
+        ], group.isGroup)
+        return { system, turnContext }
       }
       // 引用图先取：失败提示按每次尝试单独追加（缓存存基础 system，含上下文注入文本）
       const quoted = await collectQuotedImages(e, opt.prepared)
       const quotedMedias = quoted.medias
       quotedFailed = quoted.failed > 0
-      let system = await buildOpenAISystem()
+      const builtRequest = await buildOpenAIRequest()
+      const system = builtRequest.system
 
       logger.debug(system)
       let opts = {
@@ -705,6 +929,7 @@ class Core {
         // systemMessage: promptPrefix
       }
       option.systemMessage = system
+      option.turnContext = builtRequest.turnContext
       option.paimon_globalInnerOs = Config.paimon_globalInnerOs
       if (conversation) {
         if (!conversation.conversationId) {
@@ -734,7 +959,9 @@ class Core {
             }
             const nextGroupContextLength = retryLengths[i]
             logger.warn(`[chatgpt] 上下文超限，压缩群聊记录后重试，groupContextLength=${nextGroupContextLength}。若频繁出现，请检查锅巴中的“回复内容最大Token数(apiMaxToken)”与“模型总上下文Token数(maxModelTokens)”配置是否过紧。`)
-            sendOption.systemMessage = await buildOpenAISystem(nextGroupContextLength)
+            const rebuilt = await buildOpenAIRequest(nextGroupContextLength)
+            sendOption.systemMessage = rebuilt.system
+            sendOption.turnContext = rebuilt.turnContext
           }
         }
       }
@@ -745,19 +972,20 @@ class Core {
         const {
           funcMap,
           promptAddition,
-          systemAddition
+          systemDynamic
         } = await collectTools(e)
         if (!option.completionParams) {
           option.completionParams = {}
         }
         promptAddition && (prompt += promptAddition)
-        systemAddition && (option.systemMessage += systemAddition)
+        extraSystemDynamic = systemDynamic || ''
         option.completionParams.tools = Object.keys(funcMap).map(k => ({
           type: "function",
           function: funcMap[k].function
         }))
-        extraSystemMessage = systemAddition || ''
-        option.systemMessage = await buildOpenAISystem()
+        const rebuiltForTools = await buildOpenAIRequest()
+        option.systemMessage = rebuiltForTools.system
+        option.turnContext = rebuiltForTools.turnContext
 
         let msg
         /** 工具轮思考（含被重归类的独白），跨轮累积后并入最终 thinking_text */
@@ -1047,7 +1275,7 @@ async function executeResponsesToolCalls(core, e, toolCalls, funcMap, isAdmin, s
 /**
  * 收集tools
  * @param e
- * @return {Promise<{systemAddition, funcMap: {}, promptAddition: string}>}
+ * @return {Promise<{systemDynamic: string, funcMap: {}, promptAddition: string}>}
  */
 async function collectTools(e) {
   /** 搜索/网络来源 总工具 */
@@ -1147,8 +1375,10 @@ async function collectTools(e) {
     { condition: Config.viewForwardMsgTool, ToolClass: ViewForwardMsgTool },
     { condition: Config.ScheduleTask_Tool, ToolClass: ScheduleTaskTool },
     { condition: Config.TTSAudio_Tool, ToolClass: TTSAudioTool },
-    /** 群公告是群内公开的只读信息：只要在群里就能用，与 Bot 是否管理员、提问者身份都无关，故不进 groupAdminToolMap */
-    { condition: Config.toolGroupAdminArr.includes('GroupNotice') && e?.isGroup, ToolClass: GetGroupNoticeTool },
+    /** 群公告是群内公开的只读信息：工具清单必须与场景无关，否则私聊↔群聊的缓存前缀
+     *  从 tools 处就分叉（tools 排在 system 之前）。私聊调用由 resolveGroupToolContext
+     *  返回「该工具只能在群聊中使用」，不会崩。 */
+    { condition: Config.toolGroupAdminArr.includes('GroupNotice'), ToolClass: GetGroupNoticeTool },
     { condition: Config.generateMathRender_ToolSwitch, ToolClass: GenerateMathRenderTool },
     { condition: Config.generateHtml_ToolSwitch, ToolClass: GenerateHtmlTool },
     { condition: Config.generateGraphCalculator_ToolSwitch, ToolClass: GenerateGraphCalculatorTool },
@@ -1181,7 +1411,7 @@ async function collectTools(e) {
     }
   }
 
-  let systemAddition = ''
+  let systemDynamic = '' // 动态段：每条消息都变的 message_id，走 turnContext
   if (e.isGroup) {
     let botInfo = await e.bot?.pickMember?.(e.group_id, getUin(e)) || await e.bot?.getGroupMemberInfo?.(e.group_id, getUin(e))
     if (['admin', 'owner'].includes(botInfo.role)) {
@@ -1201,9 +1431,9 @@ async function collectTools(e) {
       // 用于撤回和加精的id
       if (e.source?.seq) {
         let source = (await e.group.getChatHistory(e.source?.seq, 1)).pop()
-        systemAddition += `\nthe last message is replying to ${source.message_id}"\n`
+        systemDynamic += `\nthe last message is replying to ${source.message_id}"\n`
       } else {
-        systemAddition += `\nthe last message id is ${e.message_id}. `
+        systemDynamic += `\nthe last message id is ${e.message_id}. `
       }
     }
   }
@@ -1232,7 +1462,7 @@ async function collectTools(e) {
 
   return {
     funcMap: buildFuncMap(tools),
-    systemAddition,
+    systemDynamic,
     promptAddition
   }
 }

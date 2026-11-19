@@ -10,9 +10,29 @@ import globalFetch from 'node-fetch'
 import { fetchSSE } from './fetch-sse.js'
 import { syncInnerOs } from '../innerOs.js'
 import { fetchWithConnectionRetry } from '../network-retry.js'
+import { pickCacheUsage } from './cacheUsage.js'
 import { openai, Role } from './types.js'
 
 const CHATGPT_MODEL = 'gpt-4o-mini'
+/** 已经打过「上游没给缓存字段」日志的 provider。客户端是每条消息新建的，标志不能挂在实例上 */
+const usageShapeLogged = new Set<string>()
+/**
+ * 把本轮群聊环境插到本轮提问之前。
+ *
+ * 上游（Gemini 兼容层）只认「整段 system 一字不差」的缓存：群聊记录、message_id、
+ * 当前时间一旦写进 system，整条链路就恒为 0 命中，前面放多少稳定内容都白搭。
+ * 挪到请求里的独立 user 消息后 system 保持稳定，而这份上下文只存在于本次请求，
+ * 不进 currentMessages，落库的历史不会被它撑大。
+ */
+function insertTurnContext(messages: types.openai.ChatCompletionRequestMessage[], turnContext: string): void {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i].role === 'user') {
+            messages.splice(i, 0, { role: 'user', content: turnContext })
+            return
+        }
+    }
+    messages.push({ role: 'user', content: turnContext })
+}
 
 const USER_LABEL_DEFAULT = 'User'
 const ASSISTANT_LABEL_DEFAULT = 'ChatGPT'
@@ -373,6 +393,12 @@ export class ChatGPTAPI {
             },
             upsert: m => this._upsertMessage(m),
         })
+        // 本轮群聊环境放在 innerOs 之后插入：innerOs 找的是「首条 user 消息」，
+        // 先插会让全局破限提示落进群聊记录块里，而不是落进用户这句提问。
+        // 只改请求副本，currentMessages 不受影响，落库的聊天记录不会被撑大。
+        if (opts.turnContext) {
+            insertTurnContext(messages, opts.turnContext)
+        }
 
         if (trimInfo.trimmed) {
             logger.info(
@@ -615,24 +641,27 @@ export class ChatGPTAPI {
                 }
             }
         ).then(async (message) => {
-            const usage = message.detail?.usage || {
-                prompt_tokens: numTokens,
-                completion_tokens: 0,
-                total_tokens: numTokens
-            };
-
-            const apiPromptTokens = usage.prompt_tokens;
-            const outTokens = usage.completion_tokens || 0;
-            const totalTokenCount = usage.total_tokens || (apiPromptTokens + outTokens);
-            const usageDetails = usage as any;
-            const reportedCacheReadTokens = usageDetails.cache_read_input_tokens
-                ?? usageDetails.prompt_tokens_details?.cached_tokens
-                ?? usageDetails.input_tokens_details?.cached_tokens;
-            const cacheReadTokens = reportedCacheReadTokens ?? 0;
-            const reportedCacheWriteTokens = usageDetails.cache_creation_input_tokens
-                ?? usageDetails.prompt_tokens_details?.cache_write_tokens
-                ?? usageDetails.input_tokens_details?.cache_write_tokens;
-            const cacheWriteTokens = reportedCacheWriteTokens ?? 0;
+            // 上游没给 usage 时不要伪造 0：日志必须能区分「没上报」与「真的没花」。
+            // 下面的本地估算只用于预算判断，不写进日志。
+            const usageDetails = (message.detail?.usage || {}) as any;
+            const reportedPromptTokens: number | undefined = typeof usageDetails.prompt_tokens === 'number' ? usageDetails.prompt_tokens : undefined
+            const reportedCompletionTokens: number | undefined = typeof usageDetails.completion_tokens === 'number' ? usageDetails.completion_tokens : undefined
+            const reportedTotalTokens: number | undefined = typeof usageDetails.total_tokens === 'number' ? usageDetails.total_tokens : undefined
+            const apiPromptTokens = reportedPromptTokens ?? numTokens;
+            const outTokens = reportedCompletionTokens ?? 0;
+            // 字段映射统一走 pickCacheUsage：OpenAI / Anthropic / DeepSeek / 中转的写法都要认
+            const { read: reportedCacheReadTokens, write: reportedCacheWriteTokens } = pickCacheUsage(usageDetails)
+            const cacheReadTokens = reportedCacheReadTokens ?? 0
+            const cacheWriteTokens = reportedCacheWriteTokens ?? 0
+            // 首次遇到「上游没给缓存字段」时，把 usage 的键名打出来：能一眼分辨是上游根本
+            // 不给（真 0），还是字段名不认（假 0）。按通道只打一次，避免每条消息刷屏。
+            // providerName 为空是常态，只用它做键会让所有未命名通道共用一个键、后面的通道
+            // 永久不再提示，因此用 baseUrl 兜底区分。
+            const shapeKey = this._providerName || this._apiBaseUrl || 'default'
+            if (reportedCacheReadTokens == null && !usageShapeLogged.has(shapeKey)) {
+                usageShapeLogged.add(shapeKey)
+                logger.info(`[Chatgpt][API] 本次响应没有缓存字段；上游 usage 键：${Object.keys(usageDetails || {}).join(', ') || '(空)'}。若上游其实命中了缓存，请按该键名补映射。`)
+            }
             const reportedReasoningTokens = usageDetails.completion_tokens_details?.reasoning_tokens
                 ?? usageDetails.output_tokens_details?.reasoning_tokens
                 ?? usageDetails.reasoning_tokens;
@@ -645,9 +674,10 @@ export class ChatGPTAPI {
                 ? apiPromptTokens - cachedInputTokens
                 : apiPromptTokens;
             const cacheableInputTokens = freshInputTokens + cachedInputTokens;
-            const cacheHitRate = cacheableInputTokens > 0
+            // 分母里混着本地估算时（上游只给命中量、不给输入量）百分比没有意义，只报绝对量
+            const cacheHitRate = reportedPromptTokens != null && cacheableInputTokens > 0
                 ? (cacheReadTokens / cacheableInputTokens) * 100
-                : 0;
+                : null;
             const cacheWriteInfo = reportedCacheWriteTokens == null
                 ? ''
                 : ` | 缓存写入(${cacheWriteTokens})`;
@@ -656,9 +686,11 @@ export class ChatGPTAPI {
                 : ` | 推理Token(${reasoningTokens})`;
             const cacheReadInfo = reportedCacheReadTokens == null
                 ? ''
-                : ` | 缓存命中(${cacheReadTokens}, ${cacheHitRate.toFixed(1)}%)`;
+                : cacheHitRate == null
+                    ? ` | 缓存命中(${cacheReadTokens})`
+                    : ` | 缓存命中(${cacheReadTokens}, ${cacheHitRate.toFixed(1)}%)`;
 
-            logger.info(`[Chatgpt][API]${this._providerName ? `[${this._providerName}]` : ''} 输入Token(${apiPromptTokens})${maxTokens ? ` | 回复上限(${maxTokens})` : ''} | 回答Token(${answerTokens})${reasoningInfo} | 累计Token(${totalTokenCount})${cacheWriteInfo}${cacheReadInfo}`);
+            logger.info(`[Chatgpt][API]${this._providerName ? `[${this._providerName}]` : ''} 输入Token(${reportedPromptTokens ?? '未报告'})${maxTokens ? ` | 回复上限(${maxTokens})` : ''} | 回答Token(${reportedCompletionTokens == null ? '未报告' : answerTokens})${reasoningInfo} | 累计Token(${reportedTotalTokens ?? '未报告'})${cacheWriteInfo}${cacheReadInfo}`);
 
             if (apiPromptTokens + maxTokens > this._maxModelTokens) {
                 logger.warn(`[ChatGPT][API] 当前 token 配置边界过紧：输入Token(${apiPromptTokens}) + 回复上限(${maxTokens}) > 总上下文(${this._maxModelTokens})。请检查锅巴中的“回复内容最大Token数(apiMaxToken)”与“模型总上下文Token数(maxModelTokens)”配置是否过紧；插件将依赖历史裁剪，若仍超限，可能触发群聊上下文压缩或重试。`);
@@ -747,10 +779,13 @@ export class ChatGPTAPI {
         let stopReason = 'complete'
 
         let functionToken = 0
-        let numTokens = functionToken
+        // 本轮群聊环境不在 messages 里，但仍占上下文预算：漏算会让压缩判断失灵，
+        // 一超限就只能靠上层重试兜底。
+        const turnContextTokens = opts.turnContext ? await this._getTokenCount(opts.turnContext) : 0
+        let numTokens = functionToken + turnContextTokens
 
         do {
-            let nextNumTokensEstimate = functionToken
+            let nextNumTokensEstimate = functionToken + turnContextTokens
             for (const message of nextMessages) {
                 nextNumTokensEstimate += await this._getMessageTokenEstimate(message)
             }

@@ -64,6 +64,8 @@ export type SendMessageOptions = {
     paimon_globalInnerOs?: string
     /** 工具轮：本轮用户消息的原始 content，按消息 id 回放（库里只剩 [图片] 占位符） */
     turnContent?: { id: string, content: string | openai.ChatCompletionContentPart[] }
+    /** 本轮群聊环境：只插进本次请求的最后一条 user 之前，不落库、不进 system */
+    turnContext?: string
 }
 
 export type MessageActionType = 'next' | 'variant'

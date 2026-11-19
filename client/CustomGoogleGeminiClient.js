@@ -259,12 +259,21 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       // 而 generateContent 每次请求都必须自带完整上下文，不回填的话模型拿到工具结果后就看不出图。
       // 首段文本以历史为准（syncInnerOs 可能刚写入全局提示），其余 parts 用本轮原始内容。
       contents: history.map(({ id, role, parts }) => {
-        if (!turnParts || id !== turnParts.id) return { role, parts }
-        const restored = _.cloneDeep(turnParts.parts)
-        if (restored[0]?.text !== undefined && typeof parts?.[0]?.text === 'string') {
-          restored[0].text = parts[0].text
+        let turnPartList = parts
+        if (turnParts && id === turnParts.id) {
+          const restored = _.cloneDeep(turnParts.parts)
+          if (restored[0]?.text !== undefined && typeof parts?.[0]?.text === 'string') {
+            restored[0].text = parts[0].text
+          }
+          turnPartList = restored
         }
-        return { role, parts: restored }
+        // 本轮群聊环境只进请求：Gemini 要求 user/model 交替，只能作为本轮 user 的第一个
+        // part 前置；写进落库消息会被下一轮当历史重放，所以在请求副本上拼。
+        // 工具回填轮的 parts 必须是 functionResponse，混入文本会被判为非法参数，跳过。
+        if (opt.turnContext && id === idThis && !opt.functionResponse?.length) {
+          turnPartList = [{ text: opt.turnContext }, ...turnPartList]
+        }
+        return { role, parts: turnPartList }
       }),
       safetySettings: [
         { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.OFF },
@@ -371,8 +380,11 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       // 返回 token 统计信息
       const usage = response.usageMetadata;
       if (usage) {
-        const numTokens = usage.promptTokenCount || 0;
-        const outTokens = usage.candidatesTokenCount || 0;
+        // 上游没报的字段不要补 0：日志必须能区分「没上报」与「真的没花」
+        const reportedInputTokens = typeof usage.promptTokenCount === 'number' ? usage.promptTokenCount : undefined;
+        const reportedOutTokens = typeof usage.candidatesTokenCount === 'number' ? usage.candidatesTokenCount : undefined;
+        const numTokens = reportedInputTokens ?? 0;
+        const outTokens = reportedOutTokens ?? 0;
         const maxTokens = opt.maxOutputTokens || 0;
         const reportedCacheReadTokens = usage.cachedContentTokenCount;
         const cacheReadTokens = reportedCacheReadTokens ?? 0;
@@ -382,17 +394,24 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
           ? numTokens - cacheReadTokens
           : numTokens;
         const cacheableInputTokens = freshInputTokens + cacheReadTokens;
-        const cacheHitRate = cacheableInputTokens > 0
+        // 分母由 promptTokenCount 撑着：缺这个字段时百分比没有意义，只报命中绝对量
+        const cacheHitRate = reportedInputTokens != null && cacheableInputTokens > 0
           ? (cacheReadTokens / cacheableInputTokens) * 100
-          : 0;
-        const totalTokenCount = usage.totalTokenCount ?? (numTokens + outTokens + reasoningTokens);
+          : null;
+        const totalTokenCount = typeof usage.totalTokenCount === 'number'
+          ? usage.totalTokenCount
+          : reportedInputTokens == null && reportedOutTokens == null
+            ? null
+            : numTokens + outTokens + reasoningTokens;
         const reasoningInfo = reportedReasoningTokens == null
           ? ''
           : ` | 推理Token(${reasoningTokens})`;
         const cacheReadInfo = reportedCacheReadTokens == null
           ? ''
-          : ` | 缓存命中(${cacheReadTokens}, ${cacheHitRate.toFixed(1)}%)`;
-        logger.info(`[Chatgpt][Gemini]${this.providerName ? `[${this.providerName}]` : ''} 输入Token(${numTokens})${maxTokens ? ` | 回复上限(${maxTokens})` : ''} | 回答Token(${outTokens})${reasoningInfo} | 累计Token(${totalTokenCount})${cacheReadInfo}`);
+          : cacheHitRate == null
+            ? ` | 缓存命中(${cacheReadTokens})`
+            : ` | 缓存命中(${cacheReadTokens}, ${cacheHitRate.toFixed(1)}%)`;
+        logger.info(`[Chatgpt][Gemini]${this.providerName ? `[${this.providerName}]` : ''} 输入Token(${reportedInputTokens == null ? '未报告' : numTokens})${maxTokens ? ` | 回复上限(${maxTokens})` : ''} | 回答Token(${reportedOutTokens == null ? '未报告' : outTokens})${reasoningInfo} | 累计Token(${totalTokenCount ?? '未报告'})${cacheReadInfo}`);
       }
     } catch (err) {
       logger.info(`[Chatgpt][Gemini] 打印 Token 日志失败: ${err.message}`);
@@ -557,14 +576,6 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       if (toolLimitReached) {
         logger.warn(`Gemini工具调用已达最大轮次上限 ${maxToolRounds} 轮，强制下一轮不使用工具`)
         responseOpt.toolMode = 'NONE'
-      }
-
-      // 添加明确的系统指示
-      const toolResultPrefix = "以下是工具调用的结果，请直接回答用户，不要再次调用工具：\n\n";
-      if (responseOpt.system) {
-        responseOpt.system = toolResultPrefix + responseOpt.system;
-      } else {
-        responseOpt.system = toolResultPrefix;
       }
 
       // 递归直到返回text
