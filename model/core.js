@@ -266,6 +266,7 @@ class Core {
       const request = async (...args) => {
         const url = new URL(args[0])
         if (!['http:', 'https:'].includes(url.protocol)) throw new Error('模型提供商地址需要使用 http 或 https')
+        opt.onAnswerRequest?.()
         state.requested = true
         return newFetch(...args)
       }
