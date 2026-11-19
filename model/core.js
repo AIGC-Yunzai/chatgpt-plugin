@@ -116,6 +116,21 @@ function appendGroupAutoReplyPrompt(system, opt) {
 }
 
 /**
+ * 上游报上下文超限、且所有回退都试过之后的兜底：丢弃该会话，让下一轮从零开始。
+ *
+ * 删的 key 必须与 apps/chat.js 落盘时同一套算法（V2 + 通道 id + 连接版本 + scope）：
+ * 旧格式 `CHATGPT:CONVERSATIONS:<uin>` 早已无人写入，删它等于没删，下一轮继续撞同一堵墙。
+ * 传进来的是主通道行——会话就是按它加载的，回退到备用通道时读写的是同一份内存对象。
+ */
+async function resetOverflowConversation({ e, config, row }) {
+  const scope = e.isGroup && config.groupMerge ? String(e.group_id) : e.sender.user_id
+  // 这是会删数据的动作：必须留痕，否则用户说「怎么突然忘了」时无从查起
+  logger.warn(`[ChatGPT] 上下文超限且回退链已耗尽，重置会话：${providerLabel(row)} scope=${scope}`)
+  await redis.del(providerConversationKey(row, scope))
+  await redis.del(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`)
+}
+
+/**
  * 本轮可变上下文的外层标记。
  *
  * 群名、群成员、群聊记录、message_id、当前时间每轮都会变，一律不许进 system：
@@ -436,7 +451,7 @@ class Core {
     if (backup && (backup.type !== main.type || backup.id === main.id)) throw new Error('失败回退配置与主模型不匹配，请在锅巴重新选择')
     const prepared = {}
     const owner = this
-    return runProviderFallback(main, backup, async (row, state) => {
+    const run = () => runProviderFallback(main, backup, async (row, state) => {
       if (!String(row[KEY_FIELDS[row.type]] || '').split(/[,，;]/).some(key => key.trim())) throw new Error(`${providerLabel(row)} 尚未配置密钥`)
       const cfg = providerConfig(row, source)
       cfg[PROMPT_FIELDS[row.type]] = main[PROMPT_FIELDS[main.type]]
@@ -461,24 +476,23 @@ class Core {
       if (result) { result.actualProviderId = row.id; result.actualProviderVersion = connectionVersion(row); result.actualStore = cfg.responsesStore === true }
       return result
     }, { enabled: opt.allowFallback === true, onRetry: (row, n) => logger.warn(`[ChatGPT] 模型请求失败，开始第 ${n + 1} 次尝试：${row.name}`) })
+
+    try {
+      return await run()
+    } catch (err) {
+      // 回退全试过仍撞上下文上限：硬重置该会话，让下一轮从零开始。
+      // 不做压缩/裁剪重试——那会把 system 按不同窗口重建成不同长度，缓存前缀每次都作废，
+      // 也救不回「单条消息本身就超限」的情况。
+      if (!String(err?.message || '').includes('context_length_exceeded')) throw err
+      await resetOverflowConversation({ e, config: source, row: main })
+      if (typeof owner.reply === 'function') await owner.reply('字数超限啦，将为您自动结束本次对话。')
+      else logger.warn('[ChatGPT] 上下文超限已重置会话，但当前上下文没有 reply 方法，无法告知用户')
+      return null
+    }
   }
 
   async sendWithProvider(prompt, conversation, use, e, opt, Config) {
     const { getMessageById, upsertMessage } = opt.history
-
-    /**
-     * 上下文超限后清空当前会话。key 必须与 apps/chat.js 落盘时同一套算法
-     * （V2 + 通道 id + 连接版本 + scope）：旧格式 `CHATGPT:CONVERSATIONS:<uin>`
-     * 早已无人写入，删它等于没删，下一轮会继续撞同一堵墙。
-     *
-     * 这里的 Config 是 providerConfig 的合并结果（全局配置 + 通道行），
-     * 因此 providerConversationKey 能取到通道 id，也能取到 groupMerge。
-     */
-    const clearOverflowConversation = async () => {
-      const scope = e.isGroup && Config.groupMerge ? String(e.group_id) : e.sender.user_id
-      await redis.del(providerConversationKey(Config, scope))
-      await redis.del(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`)
-    }
 
     opt = {
       enableSmart: Config.smartMode,
@@ -826,12 +840,6 @@ class Core {
         }
         return msg
       } catch (err) {
-        if (!opt.allowFallback && err.message?.includes('context_length_exceeded')) {
-          logger.warn(err)
-          await clearOverflowConversation()
-          await this.reply('字数超限啦，将为您自动结束本次对话。')
-          return null
-        }
         logger.error(err)
         throw err
       }
@@ -1129,15 +1137,8 @@ class Core {
             upsertMessage(msg).catch(err => logger.warn('[chatgpt] 清理存储中的工具调用记录失败', err))
           }
         } catch (err) {
-          if (!opt.allowFallback && err.message?.includes('context_length_exceeded')) {
-            logger.warn(err)
-            await clearOverflowConversation()
-            await this.reply('字数超限啦，将为您自动结束本次对话。')
-            return null
-          } else {
-            logger.error(err)
-            throw err
-          }
+          logger.error(err)
+          throw err
         }
         if (toolRoundThinking) {
           msg.thinking_text = toolRoundThinking + (msg.thinking_text || '')
@@ -1151,15 +1152,8 @@ class Core {
             : prompt;
           msg = await sendOpenAI(messageContent, option)
         } catch (err) {
-          if (!opt.allowFallback && err.message?.includes('context_length_exceeded')) {
-            logger.warn(err)
-            await clearOverflowConversation()
-            await this.reply('字数超限啦，将为您自动结束本次对话。')
-            return null
-          } else {
-            logger.error(err)
-            throw err
-          }
+          logger.error(err)
+          throw err
         }
         return msg
       }

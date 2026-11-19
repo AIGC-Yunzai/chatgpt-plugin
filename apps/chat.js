@@ -1071,8 +1071,8 @@ export class chatgpt extends plugin {
       if (chatMessage?.noMsg) {
         return false
       }
-      if ((use === 'api' || use === 'responses') && !chatMessage) {
-        // 字数超限直接返回
+      if (!chatMessage) {
+        // 上下文超限：core 已重置该会话并告知用户，这里直接返回，不再落库
         return false
       }
       if (use === 'responses') {

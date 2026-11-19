@@ -46,6 +46,8 @@ for (const [path, name, provider] of [
       if (scriptedReply) { await this.options.fetch('https://fixture.invalid', {}); return scriptedReply(this.options, options, provider) }
       if (remainingContextFailures > 0) {
         remainingContextFailures--
+        // 真实上游是先收到请求再回 400：不先 touch fetch，回退层会以为请求没发出而不重试
+        await this.options.fetch('https://fixture.invalid', {})
         throw new Error('请求失败：context_length_exceeded')
       }
       return { text: '正常回复', id: 'id' }
@@ -284,38 +286,91 @@ test('没有消息标识的合成事件不进入群历史', async () => {
   assert.deepEqual(await msgHistoryMgr.getGroupHistoryContext({ ...synthetic, group: undefined }, 20), [])
 })
 
+/** 记录被删的 redis 键：重置是删数据的动作，只断言外部可见的键名 */
+function stubRedisDel(t) {
+  const deleted = []
+  const previous = globalThis.redis.del
+  globalThis.redis.del = async key => { deleted.push(String(key)); return 1 }
+  t.after(() => { globalThis.redis.del = previous })
+  return deleted
+}
+
 for (const provider of ['api', 'responses']) {
-  test(`${provider} 上下文超限不再压缩重试：只请求一次，清该通道会话并结束对话`, async t => {
+  test(`${provider} 回退全耗尽仍超限才重置会话，并告知用户结束`, async t => {
     enableCacheFixture(t)
     const { selected, historyCalls } = groupHistoryFixture()
-    const deleted = []
-    const previousDel = globalThis.redis.del
-    globalThis.redis.del = async key => { deleted.push(String(key)); return 1 }
-    t.after(() => {
-      globalThis.redis.del = previousDel
-      remainingContextFailures = 0
-    })
+    const deleted = stubRedisDel(t)
+    t.after(() => { remainingContextFailures = 0 })
     remainingContextFailures = 2
     const requestStart = requests.length
     const replies = []
     // sendMessage 的 this 是插件实例（负责真正发消息）；测试里只提供 reply 即可
     const owner = { reply: async text => { replies.push(String(text)) } }
 
-    // 已对用户明说「本次对话结束」，因此不抛错、也不再回退重试，直接返回 null
     const result = await core.sendMessage.call(owner, selected.raw_message, {}, provider, selected, {
-      allowFallback: false, enableSmart: false, settings: { enableGroupContext: true }
+      allowFallback: true, enableSmart: false, settings: { enableGroupContext: true }
     })
-    assert.equal(result, null)
 
-    assert.equal(requests.length - requestStart, 1, '超限后不再按递减窗口重试')
-    assert.equal(historyCalls.length, 1, '不再用不同窗口长度重建群记录')
+    // 生产入口恒传 allowFallback=true：主通道会原地重试一次，耗尽后才重置
+    assert.equal(result, null)
+    assert.equal(requests.length - requestStart, 2, '主通道重试一次后放弃，不再按递减窗口重试')
+    assert.equal(historyCalls.length, 1, '重试复用同一份群记录快照')
     assert.ok(replies.some(text => text.includes('字数超限')), '要告知用户本次对话已结束')
     // 删的必须是 apps/chat.js 落盘用的那套 V2 键：旧格式早已无人写入，删了等于没删
     assert.equal(deleted.length, 2, `预期删会话与情绪两条键，实际 ${deleted.join(', ')}`)
     assert.match(deleted[0], new RegExp(`^CHATGPT:CONVERSATIONS_V2:${provider}:.+:123$`))
     assert.equal(deleted[1], 'CHATGPT:WRONG_EMOTION:123')
   })
+
+  test(`${provider} 重试成功就不重置会话`, async t => {
+    enableCacheFixture(t)
+    const { selected } = groupHistoryFixture()
+    const deleted = stubRedisDel(t)
+    t.after(() => { remainingContextFailures = 0 })
+    remainingContextFailures = 1
+    const replies = []
+    const owner = { reply: async text => { replies.push(String(text)) } }
+
+    const result = await core.sendMessage.call(owner, selected.raw_message, {}, provider, selected, {
+      allowFallback: true, enableSmart: false, settings: { enableGroupContext: true }
+    })
+
+    assert.equal(result.text, '正常回复')
+    assert.deepEqual(deleted, [], '还有救的时候不能删会话')
+    assert.deepEqual(replies, [], '没重置就不该发结束语')
+  })
 }
+
+test('配了备用通道时三次尝试都超限才重置，且只删主通道会话', async t => {
+  enableCacheFixture(t)
+  const raw = Config.getConfig()
+  const previousRows = raw.modelProviders.api
+  const previousFallback = raw.fallbackProviderId
+  raw.modelProviders.api = [...previousRows, { ...previousRows[0], id: 'api-backup', name: 'api-backup' }]
+  raw.fallbackProviderId = 'api-backup'
+  t.after(() => {
+    raw.modelProviders.api = previousRows
+    raw.fallbackProviderId = previousFallback
+    remainingContextFailures = 0
+  })
+  const { selected } = groupHistoryFixture()
+  const deleted = stubRedisDel(t)
+  remainingContextFailures = 3
+  const requestStart = requests.length
+  const replies = []
+
+  const result = await core.sendMessage.call(
+    { reply: async text => { replies.push(String(text)) } },
+    selected.raw_message, {}, 'api', selected,
+    { allowFallback: true, enableSmart: false, settings: { enableGroupContext: true } }
+  )
+
+  assert.equal(result, null)
+  assert.equal(requests.length - requestStart, 3, '主通道重试一次 + 备用通道一次')
+  // 会话按主通道加载，重置也只能删主通道的键；备用通道的键不参与这一轮的读写
+  assert.match(deleted[0], /^CHATGPT:CONVERSATIONS_V2:api:.+:123$/)
+  assert.equal(replies.length, 1)
+})
 
 function enableCacheFixture(t) {
   const raw = Config.getConfig()
