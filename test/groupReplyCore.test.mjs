@@ -285,21 +285,35 @@ test('没有消息标识的合成事件不进入群历史', async () => {
 })
 
 for (const provider of ['api', 'responses']) {
-  test(`${provider} 上下文超限重试仍读取最新记录并保留引用身份`, async t => {
+  test(`${provider} 上下文超限不再压缩重试：只请求一次，清该通道会话并结束对话`, async t => {
+    enableCacheFixture(t)
     const { selected, historyCalls } = groupHistoryFixture()
-    const requestStart = requests.length
-    remainingContextFailures = 2
-    t.after(() => { remainingContextFailures = 0 })
-    await core.sendMessage(selected.raw_message, {}, provider, selected, {
-      enableSmart: false, groupAutoReply: true, settings: { enableGroupContext: true }
+    const deleted = []
+    const previousDel = globalThis.redis.del
+    globalThis.redis.del = async key => { deleted.push(String(key)); return 1 }
+    t.after(() => {
+      globalThis.redis.del = previousDel
+      remainingContextFailures = 0
     })
-    assert.deepEqual(historyCalls, [20, 15, 10].map(count => ({ seq: 0, count })))
-    for (const request of requests.slice(requestStart)) {
-      assert.match(systemOf(request), /打游戏突然没声音了，但是麦克风还能用/)
-      assert.ok(systemOf(request).endsWith(groupAutoReplyPrompt))
-    }
-    assert.equal(selected.message_id, 'selected-message')
-    assert.equal(selected.seq, 101)
+    remainingContextFailures = 2
+    const requestStart = requests.length
+    const replies = []
+    // sendMessage 的 this 是插件实例（负责真正发消息）；测试里只提供 reply 即可
+    const owner = { reply: async text => { replies.push(String(text)) } }
+
+    // 已对用户明说「本次对话结束」，因此不抛错、也不再回退重试，直接返回 null
+    const result = await core.sendMessage.call(owner, selected.raw_message, {}, provider, selected, {
+      allowFallback: false, enableSmart: false, settings: { enableGroupContext: true }
+    })
+    assert.equal(result, null)
+
+    assert.equal(requests.length - requestStart, 1, '超限后不再按递减窗口重试')
+    assert.equal(historyCalls.length, 1, '不再用不同窗口长度重建群记录')
+    assert.ok(replies.some(text => text.includes('字数超限')), '要告知用户本次对话已结束')
+    // 删的必须是 apps/chat.js 落盘用的那套 V2 键：旧格式早已无人写入，删了等于没删
+    assert.equal(deleted.length, 2, `预期删会话与情绪两条键，实际 ${deleted.join(', ')}`)
+    assert.match(deleted[0], new RegExp(`^CHATGPT:CONVERSATIONS_V2:${provider}:.+:123$`))
+    assert.equal(deleted[1], 'CHATGPT:WRONG_EMOTION:123')
   })
 }
 
@@ -366,41 +380,31 @@ for (const provider of ['api', 'responses']) {
     }
   })
 
-  test(`${provider} 工具开启时压缩重试只缩短群历史，system 与动态尾部仍完整`, async t => {
+  test(`${provider} 工具开启时只请求一次，system 稳定段与动态尾部完整`, async t => {
     enableCacheFixture(t)
     const { selected, historyCalls } = groupHistoryFixture()
     selected.bot = { nickname: '派蒙', pickMember: () => ({ role: 'admin' }) }
     const before = requests.length
-    remainingContextFailures = 4
     const result = await core.sendMessage(selected.raw_message, { replyTimestamps: [1] }, provider, selected, {
       enableSmart: true, groupAutoReply: true, system: { [provider]: '固定人设 [name]' },
       settings: { enableGroupContext: true }
     })
     assert.equal(result.text, '正常回复')
     const attempts = requests.slice(before)
-    assert.equal(attempts.length, 5)
-    // 第 2 次重试的群历史长度仍是 20，命中快照不再重复拉取；15/10/5 是新长度才重新取。
-    assert.deepEqual(historyCalls, [20, 15, 10, 5].map(count => ({ seq: 0, count })))
-    let stableSystem
-    for (const [index, request] of attempts.entries()) {
-      const system = systemOf(request)
-      const turnText = turnOf(request)
-      assert.match(system, /如果你想要At某个用户/, '压缩重试的 system 不能丢失插件规则')
-      assert.match(system, /固定人设 派蒙/)
-      assert.ok(system.endsWith(groupAutoReplyPrompt))
-      // 每次重试的群记录窗口长度不同，快照键随之变化、必然重建：system 里只有快照段该变
-      if (stableSystem !== undefined) assert.equal(stableOnlyOf(system), stableSystem, '压缩重试之间稳定段必须一字不差')
-      stableSystem = stableOnlyOf(system)
+    assert.equal(attempts.length, 1, '正常路径不应再出现整轮重试')
+    assert.deepEqual(historyCalls, [{ seq: 0, count: 20 }])
 
-      const count = [20, 15, 10, 5, 0][index]
-      assert.equal((system.match(/messageId: latest-\d+/g) || []).length, count)
-      if (count) assert.match(system, /打游戏突然没声音了，但是麦克风还能用/)
-      else assert.doesNotMatch(system, /conversation history in the group/)
-      assert.ok(turnText.includes('the last message id is selected-message'))
-      assert.ok(turnText.indexOf('Current time:') > turnText.indexOf('the last message id is'))
-      assert.match(turnText, /Conversation timeline:/)
-      assert.equal(system.split('如果你想要At某个用户').length - 1, 1)
-    }
+    const system = systemOf(attempts[0])
+    const turnText = turnOf(attempts[0])
+    assert.match(system, /如果你想要At某个用户/, 'system 不能丢失插件规则')
+    assert.match(system, /固定人设 派蒙/)
+    assert.ok(system.endsWith(groupAutoReplyPrompt))
+    assert.equal((system.match(/messageId: latest-\d+/g) || []).length, 20)
+    assert.match(system, /打游戏突然没声音了，但是麦克风还能用/)
+    assert.ok(turnText.includes('the last message id is selected-message'))
+    assert.ok(turnText.indexOf('Current time:') > turnText.indexOf('the last message id is'))
+    assert.match(turnText, /Conversation timeline:/)
+    assert.equal(system.split('如果你想要At某个用户').length - 1, 1)
     assert.equal(selected.message_id, 'selected-message')
     assert.equal(selected.seq, 101)
   })

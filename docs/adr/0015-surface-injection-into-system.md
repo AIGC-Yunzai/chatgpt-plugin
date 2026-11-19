@@ -13,7 +13,7 @@
 
 - **走 system 终点（第二候选）**。分节浮现文本语义上是常驻指令，属于 system；prompt 前置的注入文本会随 `apps/chat.js:1103-1106` 的历史落库逐轮累积重复——记忆召回也累积，但其内容按相关性每轮变化，固定的分节文本堆积起来不可接受。
 - system 注入的额外收益：不进对话历史（换 provider、清历史、跨天都不残留）；工具调用轮的每次请求都带同一份 system，注入内容对工具轮持续可见；`prepared.system` 的缓存语义（`utils/quotedImage.js:47-50`）保证一轮只拉取一次、主备 provider 重试复用同一份。
-- 四个分支的接入点：claude（`core.js:389` 前）、gemini（`core.js:470` 前）、responses（`buildResponsesInstructions` 内，含上下文超限重建路径 `core.js:566-567`）、OpenAI `api`（`buildOpenAISystem`，`core.js:661-664`）。
+- 四个分支的接入点：claude（`core.js:389` 前）、gemini（`core.js:470` 前）、responses（`buildResponsesInstructions` 内）、OpenAI `api`（`buildOpenAISystem`，`core.js:661-664`）。
 - 每轮注入、全部入口生效；失败/超时/401/空结果静默跳过，不阻塞消息发出；体积控制在服务端（`hooks.max_tokens`）而非插件侧截断。
 
 ## 与 prompt 前置候选的对比
@@ -29,7 +29,7 @@
 ## 后果
 
 - 四处分支必须逐个核对后接入：本仓已有「跨 provider 分支全称断言」失实的翻车史（见 AGENTS.md），不能只核对自己刚改的那一处。
-- responses 分支的 instructions 在上下文超限重试时会重建，注入必须放在重建函数内才能在重试后保留。
+- responses / api 分支的 instructions 在「工具收集之后」会重建一次，注入必须放在重建函数内才能保留；2026-11-19 起上下文超限不再触发重建（压缩重试链已移除）。
 - 插件侧不做内容截断：它不知道哪条浮现更重要，带优先级的截断只能由服务端做；体积偏大时调 Ombre 的 `hooks.max_tokens`（默认 10000，范围 500–50000）。
 - `/breath-hook` 有每来源限流（Ombre `src/web/hooks.py:41-42`，来源 10 次/窗口、全局 60）；正常对话频率足够，429 与其他失败同样静默跳过。
 - 需要服务端启用 `hooks.token` 鉴权（留空时该端点只接受 Dashboard 登录态，插件进程无法通过）。

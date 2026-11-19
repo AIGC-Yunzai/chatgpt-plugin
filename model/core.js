@@ -1,4 +1,4 @@
-import { resolveProvider, providerConfig } from '../utils/providers.js'
+import { resolveProvider, providerConfig, providerConversationKey } from '../utils/providers.js'
 import { PROMPT_FIELDS, KEY_FIELDS, providerLabel, connectionVersion } from '../utils/providerProfiles.js'
 import { createAttemptHistory, runProviderFallback } from '../utils/providerFallback.js'
 import {
@@ -59,7 +59,7 @@ import { getEnabledHostedBuiltinTools } from '../utils/hostedTools.js'
 import { newFetch } from '../utils/proxy.js'
 import Keyv from 'keyv'
 import crypto from 'crypto'
-import { loadQuotedImages, appendMediaFailureHint, resolveTurnSystem } from '../utils/quotedImage.js'
+import { loadQuotedImages, resolveTurnSystem } from '../utils/quotedImage.js'
 import { buildOpenAIContent, buildResponsesInput } from '../utils/visionPayload.js'
 import { sendToolCallForwardMsg, sendToolRoundTextForwardMsg } from '../utils/toolForward.js'
 import { normalizeModelText } from '../utils/thinking.js'
@@ -113,21 +113,6 @@ const groupAutoReplyPrompt = '【群聊自主回复】\n本次回复由群聊自
 
 function appendGroupAutoReplyPrompt(system, opt) {
   return opt.groupAutoReply ? `${system}\n${groupAutoReplyPrompt}` : system
-}
-
-function getRetryGroupContextLengths(baseLength = 0) {
-  if (!Number.isFinite(baseLength) || baseLength <= 0) {
-    return [0]
-  }
-
-  const fallbackLengths = [
-    Math.floor(baseLength * 0.75),
-    Math.floor(baseLength * 0.5),
-    Math.floor(baseLength * 0.25),
-    0
-  ]
-
-  return [...new Set(fallbackLengths.filter(length => length >= 0 && length < baseLength))]
 }
 
 /**
@@ -481,6 +466,20 @@ class Core {
   async sendWithProvider(prompt, conversation, use, e, opt, Config) {
     const { getMessageById, upsertMessage } = opt.history
 
+    /**
+     * 上下文超限后清空当前会话。key 必须与 apps/chat.js 落盘时同一套算法
+     * （V2 + 通道 id + 连接版本 + scope）：旧格式 `CHATGPT:CONVERSATIONS:<uin>`
+     * 早已无人写入，删它等于没删，下一轮会继续撞同一堵墙。
+     *
+     * 这里的 Config 是 providerConfig 的合并结果（全局配置 + 通道行），
+     * 因此 providerConversationKey 能取到通道 id，也能取到 groupMerge。
+     */
+    const clearOverflowConversation = async () => {
+      const scope = e.isGroup && Config.groupMerge ? String(e.group_id) : e.sender.user_id
+      await redis.del(providerConversationKey(Config, scope))
+      await redis.del(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`)
+    }
+
     opt = {
       enableSmart: Config.smartMode,
       ...opt,
@@ -675,12 +674,9 @@ class Core {
 
       let extraSystemDynamic = '' // 动态段：message_id
       let quotedFailed = false
-      const buildResponsesInstructions = async (groupContextLength = Config.groupContextLength) => {
+      const buildResponsesInstructions = async () => {
         // 稳定段只放人设、插件规则与群记录快照；message_id、当前时间、身份走 turnContext。
-        const group = await collectGroupContext(e, {
-          ...opt.settings,
-          groupContextLength
-        })
+        const group = await collectGroupContext(e, opt.settings)
         let instructions = mergeSystemPrompt(opt.system.responses || Config.responsesSystemPrompt, e)
         if (group.enabled) {
           instructions = instructions.replaceAll('[name]', group.stableBotName || 'ChatGPT')
@@ -764,26 +760,11 @@ class Core {
         ? [...initialInput]
         : [{ role: 'user', content: initialInput }]
 
-      const sendResponsesWithContextFallback = async (input, sendOptions) => {
-        const retryLengths = !opt.allowFallback && opt.settings.enableGroupContext
-          ? getRetryGroupContextLengths(Config.groupContextLength)
-          : []
-        for (let i = 0; i <= retryLengths.length; i++) {
-          try {
-            const result = await client.sendMessage(input, sendOptions)
-            // 官网已执行的内置工具同样不能随整轮重试重复执行。
-            if (result.responseOutput?.some(item => item.type !== 'function_call' && item.type?.endsWith('_call'))) opt.onToolStart()
-            return result
-          } catch (err) {
-            const isContextExceeded = err.message?.includes('context_length_exceeded')
-            if (!isContextExceeded || i >= retryLengths.length) throw err
-            const nextGroupContextLength = retryLengths[i]
-            logger.warn(`[chatgpt][Responses] 上下文超限，压缩群聊记录后重试，groupContextLength=${nextGroupContextLength}`)
-            const rebuilt = await buildResponsesInstructions(nextGroupContextLength)
-            sendOptions.instructions = quotedFailed ? appendMediaFailureHint(rebuilt.instructions) : rebuilt.instructions
-            sendOptions.turnContext = rebuilt.turnContext
-          }
-        }
+      const sendResponses = async (input, sendOptions) => {
+        const result = await client.sendMessage(input, sendOptions)
+        // 官网已执行的内置工具要提前记账，否则外层会当成「本轮没调工具」再跑一遍。
+        if (result.responseOutput?.some(item => item.type !== 'function_call' && item.type?.endsWith('_call'))) opt.onToolStart()
+        return result
       }
 
       const sendOptions = {
@@ -796,7 +777,7 @@ class Core {
       }
 
       try {
-        let msg = await sendResponsesWithContextFallback(initialInput, sendOptions)
+        let msg = await sendResponses(initialInput, sendOptions)
         let toolRoundCount = 0
         /** 工具轮思考（含被重归类的独白），跨轮累积后并入最终 thinking_text */
         let toolRoundThinking = ''
@@ -828,10 +809,10 @@ class Core {
 
           if (Config.responsesStore) {
             sendOptions.previousResponseId = msg.id
-            msg = await sendResponsesWithContextFallback(toolResults, sendOptions)
+            msg = await sendResponses(toolResults, sendOptions)
           } else {
             statelessToolInput.push(...msg.responseOutput, ...toolResults)
-            msg = await sendResponsesWithContextFallback(statelessToolInput, sendOptions)
+            msg = await sendResponses(statelessToolInput, sendOptions)
           }
         }
 
@@ -847,6 +828,7 @@ class Core {
       } catch (err) {
         if (!opt.allowFallback && err.message?.includes('context_length_exceeded')) {
           logger.warn(err)
+          await clearOverflowConversation()
           await this.reply('字数超限啦，将为您自动结束本次对话。')
           return null
         }
@@ -870,12 +852,9 @@ class Core {
       // let system = promptPrefix
       let extraSystemDynamic = '' // 动态段：message_id
       let quotedFailed = false
-      const buildOpenAIRequest = async (groupContextLength = Config.groupContextLength) => {
+      const buildOpenAIRequest = async () => {
         // 稳定段只放人设、插件规则与群记录快照；message_id、当前时间、身份走 turnContext。
-        const group = await collectGroupContext(e, {
-          ...opt.settings,
-          groupContextLength
-        })
+        const group = await collectGroupContext(e, opt.settings)
         let system = mergeSystemPrompt(promptPrefix, e)
         if (group.enabled) {
           system = system.replaceAll('[name]', group.stableBotName || 'ChatGPT')
@@ -940,30 +919,9 @@ class Core {
       // Chat Completions 的图片走 messageContent（buildOpenAIContent），option 上没有 medias 字段
 
       /** 定义OpenAI格式请求 */
-      const sendOpenAIWithContextFallback = async (messageContent, sendOption) => {
-        const retryLengths = !opt.allowFallback && opt.settings.enableGroupContext
-          ? getRetryGroupContextLengths(Config.groupContextLength)
-          : []
-
-        for (let i = 0; i <= retryLengths.length; i++) {
-          try {
-            // logger.mark(`messageContent:\n` + JSON.stringify(messageContent, null, 2))
-            // logger.mark(`sendOption:\n` + JSON.stringify(sendOption, null, 2))
-            // 第 0 次走缓存；压缩重试后的 system 是本次特意重建的，必须绕过缓存
-            sendOption.systemMessage = resolveTurnSystem(opt.prepared, sendOption.systemMessage, quotedFailed, { useCache: i === 0 })
-            return await this.chatGPTApi.sendMessage(messageContent, sendOption)
-          } catch (err) {
-            const isContextExceeded = err.message?.indexOf('context_length_exceeded') > 0
-            if (!isContextExceeded || i >= retryLengths.length) {
-              throw err
-            }
-            const nextGroupContextLength = retryLengths[i]
-            logger.warn(`[chatgpt] 上下文超限，压缩群聊记录后重试，groupContextLength=${nextGroupContextLength}。若频繁出现，请检查锅巴中的“回复内容最大Token数(apiMaxToken)”与“模型总上下文Token数(maxModelTokens)”配置是否过紧。`)
-            const rebuilt = await buildOpenAIRequest(nextGroupContextLength)
-            sendOption.systemMessage = rebuilt.system
-            sendOption.turnContext = rebuilt.turnContext
-          }
-        }
+      const sendOpenAI = async (messageContent, sendOption) => {
+        sendOption.systemMessage = resolveTurnSystem(opt.prepared, sendOption.systemMessage, quotedFailed, { useCache: true })
+        return await this.chatGPTApi.sendMessage(messageContent, sendOption)
       }
 
       if (opt.enableSmart) {
@@ -1005,7 +963,7 @@ class Core {
             ? buildOpenAIContent(prompt || '请描述这张图片', quotedMedias)
             : prompt;
 
-          msg = await sendOpenAIWithContextFallback(messageContent, option)
+          msg = await sendOpenAI(messageContent, option)
 
           // 本轮用户消息的 id 只在这里可靠：进入工具轮后 msg.parentMessageId 已经是 tool 消息。
           // 只在本轮真的带了引用图时才记录，普通路径不带这个字段。
@@ -1155,7 +1113,7 @@ class Core {
             await common.sleep(300)
 
             // 将所有并行工具的结果一次性POST回给API，进入下一轮
-            msg = await sendOpenAIWithContextFallback(null, option)
+            msg = await sendOpenAI(null, option)
 
             if (Config.debug)
               logger.info(JSON.stringify(msg, null, 2))
@@ -1171,10 +1129,9 @@ class Core {
             upsertMessage(msg).catch(err => logger.warn('[chatgpt] 清理存储中的工具调用记录失败', err))
           }
         } catch (err) {
-          if (!opt.allowFallback && err.message?.indexOf('context_length_exceeded') > 0) {
+          if (!opt.allowFallback && err.message?.includes('context_length_exceeded')) {
             logger.warn(err)
-            await redis.del(`CHATGPT:CONVERSATIONS:${e.sender.user_id}`)
-            await redis.del(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`)
+            await clearOverflowConversation()
             await this.reply('字数超限啦，将为您自动结束本次对话。')
             return null
           } else {
@@ -1192,12 +1149,11 @@ class Core {
           let messageContent = quotedMedias.length
             ? buildOpenAIContent(prompt || '请描述这张图片', quotedMedias)
             : prompt;
-          msg = await sendOpenAIWithContextFallback(messageContent, option)
+          msg = await sendOpenAI(messageContent, option)
         } catch (err) {
-          if (!opt.allowFallback && err.message?.indexOf('context_length_exceeded') > 0) {
+          if (!opt.allowFallback && err.message?.includes('context_length_exceeded')) {
             logger.warn(err)
-            await redis.del(`CHATGPT:CONVERSATIONS:${e.sender.user_id}`)
-            await redis.del(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`)
+            await clearOverflowConversation()
             await this.reply('字数超限啦，将为您自动结束本次对话。')
             return null
           } else {

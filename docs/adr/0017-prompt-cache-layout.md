@@ -176,7 +176,7 @@ system 现在只剩稳定段，`core.js` 直接把 `option.systemStableLength` �
 
 ## 回归
 
-- `test/groupReplyCore.test.mjs`：执行真实 Core 请求组装，检查稳定段（人设、插件规则、群记录快照）的组成与顺序、群提示只走 `turnContext`、除快照外私聊与群聊的 system 逐字一致，以及 0 条历史与压缩重试时的内容保留。快照相关断言：同一群不同提问者共用同一份快照、快照冻结期内不重复拉取、拉取失败/返回空沿用旧快照、名片变化后按新键重建。快照是模块级状态，用例间靠导出的 `clearGroupSnapshotCache()` 隔离。
+- `test/groupReplyCore.test.mjs`：执行真实 Core 请求组装，检查稳定段（人设、插件规则、群记录快照）的组成与顺序、群提示只走 `turnContext`、除快照外私聊与群聊的 system 逐字一致，以及 0 条历史与超限时的行为保留。快照相关断言：同一群不同提问者共用同一份快照、快照冻结期内不重复拉取、拉取失败/返回空沿用旧快照、名片变化后按新键重建。快照是模块级状态，用例间靠导出的 `clearGroupSnapshotCache()` 隔离。
 - `test/groupContextSnapshot.test.mjs`：快照重建判定的纯函数用例（阈值折算、新增条数计数、失败与空数组一律复用）。
 - 参考实现另有一份源码结构守卫（读 `model/core.js` 文本、断言拼接顺序）。本仓不采用：`AGENTS.md` 不默认增加源码文本守卫，且同一批约束已由 `providerContext` / `groupReplyCore` 的请求体断言覆盖。Claude 断点改由 `providerClients` 断言请求里的 `system` 分块。
 - `test/cacheUsage.test.mjs`：锁住既有字段映射与「未提供 vs 明确 0」的区分。
