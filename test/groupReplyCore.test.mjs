@@ -205,23 +205,62 @@ test('没有消息标识的合成事件不进入群历史', async () => {
 })
 
 for (const provider of ['api', 'responses']) {
-  test(`${provider} 上下文超限重试仍读取最新记录并保留引用身份`, async t => {
+  test(`${provider} 上下文超限不再压缩重试：只请求一次，清该通道会话并结束对话`, async t => {
     const { selected, historyCalls } = groupHistoryFixture()
-    const requestStart = requests.length
-    remainingContextFailures = 2
-    t.after(() => { remainingContextFailures = 0 })
-    await core.sendMessage(selected.raw_message, {}, provider, selected, {
-      enableSmart: false, groupAutoReply: true, settings: { enableGroupContext: true, groupContextFromLatest: true }
+    const deleted = []
+    const previousDel = globalThis.redis.del
+    globalThis.redis.del = async key => { deleted.push(String(key)); return 1 }
+    t.after(() => {
+      if (previousDel) globalThis.redis.del = previousDel
+      else delete globalThis.redis.del
+      remainingContextFailures = 0
     })
-    assert.deepEqual(historyCalls, [20, 15, 10].map(count => ({ seq: 0, count })))
-    for (const request of requests.slice(requestStart)) {
-      assert.match(request.options.systemMessage || request.options.instructions, /打游戏突然没声音了，但是麦克风还能用/)
-      assert.ok((request.options.systemMessage || request.options.instructions).endsWith(groupAutoReplyPrompt))
-    }
-    assert.equal(selected.message_id, 'selected-message')
-    assert.equal(selected.seq, 101)
+    remainingContextFailures = 2
+    const requestStart = requests.length
+    const replies = []
+    // sendMessage 的 this 是插件实例（负责真正发消息）；测试里只提供 reply 即可
+    const owner = { reply: async text => { replies.push(String(text)) } }
+
+    // 已对用户明说「本次对话结束」，因此不抛错、也不再回退重试，直接返回 null
+    const result = await core.sendMessage.call(owner, selected.raw_message, {}, provider, selected, {
+      allowFallback: false, enableSmart: false, settings: { enableGroupContext: true, groupContextFromLatest: true }
+    })
+    assert.equal(result, null)
+
+    assert.equal(requests.length - requestStart, 1, '超限后不再按递减窗口重试')
+    assert.equal(historyCalls.length, 1, '不再用不同窗口长度重建群记录')
+    assert.ok(replies.some(text => text.includes('字数超限')), '要告知用户本次对话已结束')
+    // 删的必须是 apps/chat.js 落盘用的那套 V2 键：旧格式早已无人写入，删了等于没删
+    assert.equal(deleted.length, 2, `预期删会话与情绪两条键，实际 ${deleted.join(', ')}`)
+    assert.match(deleted[0], new RegExp(`^CHATGPT:CONVERSATIONS_V2:${provider}:.+:123$`))
+    assert.equal(deleted[1], 'CHATGPT:WRONG_EMOTION:123')
   })
 }
+
+test('群合并开启时超限清的是群维度会话键', async t => {
+  const { selected } = groupHistoryFixture()
+  const deleted = []
+  const previousDel = globalThis.redis.del
+  const cfg = Config.getConfig()
+  const previousMerge = cfg.groupMerge
+  globalThis.redis.del = async key => { deleted.push(String(key)); return 1 }
+  cfg.groupMerge = true
+  t.after(() => {
+    if (previousDel) globalThis.redis.del = previousDel
+    else delete globalThis.redis.del
+    cfg.groupMerge = previousMerge
+    remainingContextFailures = 0
+  })
+  remainingContextFailures = 1
+  const replies = []
+  const result = await core.sendMessage.call({ reply: async text => { replies.push(String(text)) } }, selected.raw_message, {}, 'api', selected, {
+    allowFallback: false, enableSmart: false, settings: { enableGroupContext: true }
+  })
+  assert.equal(result, null)
+  assert.match(deleted[0], /^CHATGPT:CONVERSATIONS_V2:api:.+:100$/)
+  assert.equal(deleted[1], 'CHATGPT:WRONG_EMOTION:123')
+  assert.ok(replies.some(text => text.includes('字数超限')))
+})
 
 test('显式禁用工具后，正常调用仍可使用原有 provider 内置工具', async () => {
   for (const provider of ['responses', 'claude', 'gemini']) {
