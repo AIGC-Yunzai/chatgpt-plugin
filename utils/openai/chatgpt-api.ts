@@ -784,15 +784,17 @@ export class ChatGPTAPI {
         // 撞上上游 context_length_exceeded 后只能清空会话。
         const turnContextTokens = opts.turnContext ? estimatePromptTokens(opts.turnContext) : 0
         let numTokens = 0
+        // 增量累加：每条消息只在加入 nextMessages 时估算一次。
+        // 原来每轮重新遍历整个 nextMessages，历史 1000 条时单次组装要 500ms+（O(n²)），
+        // 还会同步阻塞同进程的其它会话；工具轮每轮都要再跑一遍。
+        let runningTokens = turnContextTokens
+        for (const message of nextMessages) runningTokens += estimateMessageTokens(message)
 
         do {
             const includesOnlyCurrentTurn = nextMessages.length === systemMessageOffset + currentRequestMessages.length
             // 条数上限：> 而非 >=，保证 chatgptBlockCount=300 时确实保留 300 条
             const reachedBlockLimit = this._chatgptBlockCount > 0 && nextHistoryMessagesCount > this._chatgptBlockCount
-            let nextNumTokensEstimate = turnContextTokens
-            for (const message of nextMessages) {
-                nextNumTokensEstimate += estimateMessageTokens(message)
-            }
+            const nextNumTokensEstimate = runningTokens
 
             // 估算终究是估算：判断时留 20% 余量，边界上宁可早停，也不放行可能超预算的请求。
             const overBudget = nextNumTokensEstimate * 1.2 > promptBudget
@@ -856,6 +858,8 @@ export class ChatGPTAPI {
                     ...toolRequestMessages,
                     ...nextMessages.slice(systemMessageOffset)
                 ])
+                runningTokens += estimateMessageTokens(assistantRequestMessage)
+                for (const message of toolRequestMessages) runningTokens += estimateMessageTokens(message)
                 nextHistoryMessagesCount += 1 + toolRequestMessages.length
                 nextToolChainCount += 1
                 continue
@@ -879,6 +883,7 @@ export class ChatGPTAPI {
                 parentRequestMessage,
                 ...nextMessages.slice(systemMessageOffset)
             ])
+            runningTokens += estimateMessageTokens(parentRequestMessage)
             nextHistoryMessagesCount += 1
         } while (true)
 

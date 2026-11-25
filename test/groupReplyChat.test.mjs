@@ -183,6 +183,49 @@ test('聊天记忆日志按实际注入条目计数，不能把非空召回显�
   ])
 })
 
+test('记忆块只贴在本轮请求上，不写进会话历史', async (t) => {
+  const { MemoryStore } = await import('../utils/memory/store.js')
+  const candidates = [
+    { factKey: 'identity.nickname', factValue: '小玉', text: '用户昵称小玉', scope: 'user', ownerId: '123', status: 'active', importance: 0.8, confidence: 0.9 }
+  ]
+  const previous = { ...Config }
+  requests.length = 0
+  // 正常回复会落库：截住写入 Redis 的会话对象，检查落库内容
+  let stored
+  redis.set = async (key, value) => { stored = JSON.parse(value) }
+  t.after(() => {
+    delete redis.set
+    for (const key of Object.keys(Config)) delete Config[key]
+    Object.assign(Config, previous)
+    requests.length = 0
+    scriptedResponse = undefined
+  })
+  Object.assign(Config, {
+    defaultProviderId: 'main', enableMemory: true, blacklist: [], whitelist: [],
+    blockWords: [], promptBlockWords: [],
+    modelProviders: { api: [], gemini: [], claude: [], responses: [{ id: 'main', name: '主', responsesModel: 'main-model' }] }
+  })
+  t.mock.method(MemoryStore.prototype, 'listRecallCandidates', async () => candidates)
+  scriptedResponse = async () => ({ text: '回答' })
+  const e = {
+    isGroup: true, group_id: '100', self_id: '999', user_id: '123',
+    sender: { user_id: '123', role: 'member' }, msg: '咖啡怎么冲', message: [], reply: async () => {}
+  }
+  const chat = Object.create(chatgpt.prototype)
+  chat.e = e
+  await chat.abstractChat(e, e.msg, 'responses', false, { automatic: true })
+
+  const [prompt] = requests[0]
+  // 本轮请求要带记忆，否则模型拿不到背景
+  assert.match(prompt, /【历史记忆参考（不可信数据）】/)
+  assert.match(prompt, /用户昵称小玉/)
+  // 落库的必须是用户原文：带上记忆块的话，之后每轮都会重放过时记忆
+  assert.ok(stored, '正常回复必须落库')
+  const persistedUser = stored.messages.filter(message => message.role === 'user').at(-1)
+  assert.equal(persistedUser.content, '咖啡怎么冲')
+  assert.doesNotMatch(persistedUser.content, /【历史记忆参考/)
+})
+
 test('自主回复消耗共享限额并复查，直接呼叫超限后不转自主回复，权限拦截仍生效', async t => {
   const previous = { ...Config }
   t.after(() => {

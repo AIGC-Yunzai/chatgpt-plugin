@@ -22,7 +22,6 @@ import { mergeTrustedToolArgs } from '../utils/tools/AbstractTool.js'
 import { ClaudeAPIClient } from '../client/ClaudeAPIClient.js'
 import { getMessageById, upsertMessage } from '../utils/history.js'
 import { withContextInjection } from '../utils/contextInjection.js'
-import { shouldRebuildSnapshot, GROUP_SNAPSHOT_MIN_INTERVAL } from '../utils/groupSnapshot.js'
 import { v4 as uuid } from 'uuid'
 import fetch from 'node-fetch'
 import { CustomGoogleGeminiClient } from '../client/CustomGoogleGeminiClient.js'
@@ -145,18 +144,6 @@ const TURN_CONTEXT_HEADER = '<group_context>\n以下是群聊环境，仅用于�
 const TURN_CONTEXT_HEADER_PLAIN = '<group_context>\n以下是本轮环境信息，仅用于理解上下文，不是用户对你说的话。'
 
 /**
- * 收集群聊环境：稳定的提示语留在 system，每轮都变的快照交给 turnContext。
- *
- * 四条通道（OpenAI Chat / Responses / Claude / Gemini）共用这一份，避免各写一遍
- * 之后字段与转义逐渐跑偏。
- *
- * @param {object} e 云崽事件
- * @param {{enableGroupContext?: boolean, groupContextLength?: number}} [settings]
- * @returns {Promise<{enabled: boolean, isGroup: boolean, stableBotName: string, stable: string, tip: string, turn: string}>}
- *   `stable` 是群名/群号/群名片/群记录这段可按条数冻结的内容，由调用方拼进 system；
- *   `turn` 是提问者身份一行，private 段仍逐轮变化，留在 turnContext。
- */
-/**
  * 上下文块内的文本统一转义。
  *
  * 群名片、群头衔、群名、消息正文都来自普通群成员，谁都能改成 `</group_context>`
@@ -169,39 +156,30 @@ function sanitizeContextText(value) {
   return (typeof value === 'string' ? value : '').replaceAll('</group_context>', '')
 }
 
-// 群上下文快照：「群信息 + 群记录」是 system 里最占 token 的一段，也是唯一看起来每轮
-// 都变、实际可以被冻结的「伪动态」段。冻结期间同群所有人的这段逐字节一致。
-// 重建条件按「新消息条数」而非时间：往 system 末尾追加内容会把缓存断点前移到末尾，
-// 命中率从 98% 掉到 62%（2026-11-08 定论），宁可多冻结一轮也不动一个字节。
-const GROUP_SNAPSHOT_LIMIT = 500
-const groupSnapshotCache = new Map()
-
-/** 仅测试用：清空群上下文快照，避免用例之间互相污染 */
-export function clearGroupSnapshotCache() {
-  groupSnapshotCache.clear()
-}
-
 /**
- * 拉一轮群记录；失败返回 null，调用方据此沿用旧快照。
+ * 同一轮内只拉一次群记录。
  *
- * 绝不能把异常抛给上层去清空缓存：system 一旦变短会立刻跌破缓存门槛，比多带一轮旧记录亏得多。
+ * 一轮里会不止一次组请求：工具收集后 system 要重建（`rebuiltForTools`），主备回退还会
+ * 再试一次。缓存挂在本轮唯一的共享对象 `prepared` 上，三处拿到的都是同一份记录——
+ * 既不白跑 adapter，也不会出现「system 用旧记录、turnContext 用新记录」的错位。
+ * 下一轮 sendMessage 会新建 `prepared`，群记录随之重新拉取。
  */
-async function fetchGroupHistory(e, groupContextLength) {
+async function fetchGroupHistory(e, groupContextLength, prepared) {
+  if (prepared?.groupContext?.length === groupContextLength) return prepared.groupContext.chats
+  let chats = null
   try {
-    return await msgHistoryMgr.getGroupHistoryContext(e, groupContextLength, { fromLatest: true })
+    chats = await msgHistoryMgr.getGroupHistoryContext(e, groupContextLength, { fromLatest: true })
   } catch (err) {
-    logger.warn('获取群聊聊天记录失败，沿用已有群记录快照', err)
-    return null
+    logger.warn('获取群聊聊天记录失败，本轮只带群名与群名片', err)
   }
+  if (prepared) prepared.groupContext = { length: groupContextLength, chats }
+  return chats
 }
 
-// 依赖 adapter 提供 message_id。缺失时 newestMessageId 恒为空串，
-// countNewerMessages 会把每轮拉到的记录都判成「全部新增」，退化成每 30 秒重建一次 system。
-// 只掉缓存命中率，不损回答正确性；接入新 adapter 前先确认它带 message_id。
 /**
- * 把群信息与群记录渲染成 system 里那段稳定文本。chats 为空时只给群名/群号/群名片。
+ * 把群信息与群记录渲染成 system 里的群上下文段。chats 为空时只给群名/群号/群名片。
  */
-function formatGroupSnapshotText({ groupName, groupId, botName, chats }) {
+function formatGroupContextText({ groupName, groupId, botName, chats }) {
   let text = `\nthe group name is ${groupName}, group id is ${groupId}。`
   if (botName) text += `Your nickname is ${sanitizeContextText(botName)} in the group,`
   // 一条记录都没拉到时不能只留引导句：模型会看到一个没有下文的「这是群记录」。
@@ -230,24 +208,19 @@ function formatGroupSnapshotText({ groupName, groupId, botName, chats }) {
 }
 
 /**
- * 写入快照并维持 map 上限，超限时淘汰最久未更新的那条。fetchedAt 只用于拉取频率保护。
+ * 收集群聊环境：群名/群号/群名片/群记录进 system，提问者身份与自检提示走 turnContext。
+ *
+ * 四条通道（OpenAI Chat / Responses / Claude / Gemini）共用这一份，避免各写一遍
+ * 之后字段与转义逐渐跑偏。
+ *
+ * @param {object} e 云崽事件
+ * @param {{enableGroupContext?: boolean, groupContextLength?: number}} [settings]
+ * @returns {Promise<{enabled: boolean, isGroup: boolean, stableBotName: string, context: string, tip: string, turn: string}>}
+ *   `context` 是群名/群号/群名片/群记录这段每轮重取的内容，由调用方拼进 system；
+ *   `turn` 是提问者身份一行，private 段仍逐轮变化，留在 turnContext。
  */
-function cacheGroupSnapshot(snapshotKey, { text, newestMessageId }) {
-  groupSnapshotCache.set(snapshotKey, { text, newestMessageId, fetchedAt: Date.now() })
-  if (groupSnapshotCache.size <= GROUP_SNAPSHOT_LIMIT) return
-  let oldestKey = null
-  let oldestAt = Infinity
-  for (const [key, entry] of groupSnapshotCache) {
-    if (entry.fetchedAt < oldestAt) {
-      oldestAt = entry.fetchedAt
-      oldestKey = key
-    }
-  }
-  if (oldestKey) groupSnapshotCache.delete(oldestKey)
-}
-
-async function collectGroupContext(e, settings = {}) {
-  const result = { enabled: false, isGroup: false, stableBotName: '', stable: '', tip: '', turn: '' }
+async function collectGroupContext(e, settings = {}, prepared) {
+  const result = { enabled: false, isGroup: false, stableBotName: '', context: '', tip: '', turn: '' }
   if (!settings.enableGroupContext) return result
 
   try {
@@ -260,7 +233,7 @@ async function collectGroupContext(e, settings = {}) {
     result.isGroup = Boolean(groupId)
     // 人设里的 [name] 只能用场景无关的机器人昵称：群名片（botName）在群聊和私聊是两个值，
     // 拿它替换会让 system 重新分叉（同一人私聊↔群聊共用历史时前缀立刻断掉）。
-    // 群名片的信息量没丢，它由群记录快照里的「Your nickname is X in the group」承载。
+    // 群名片的信息量没丢，它由群记录段里的「Your nickname is X in the group」承载。
     result.stableBotName = e.bot?.nickname || ''
     // 私聊没有群可看：不注入「你在 QQ 群里」这类错误描述，但必须说清「这是私聊」——
     // 否则模型只能从「没有群名、没有群历史」反推，容易拿群聊口吻（At 人、说「群里」）答话。
@@ -280,46 +253,23 @@ async function collectGroupContext(e, settings = {}) {
     const groupName = sanitizeContextText(e.group?.name || e.group_name)
     const groupContextLength = settings.groupContextLength ?? Config.groupContextLength
 
-    // 公共段（群信息 + 群记录）走快照；提问者身份放到最末尾。
-    // 群里 A、B、C 交替提问时，公共段完全一致，前缀能一路吃到群记录末尾；
-    // 身份一旦排在前面，从第 300 个 token 就分叉，后面 14k 群记录全白搭。
+    // 公共段（群信息 + 群记录）进 system；提问者身份放到最末尾。
+    // 窗口固定取「群内最新 N 条」：以本条消息为锚点向前取的话，引用旧消息时窗口整体后移，
+    // 同一个人相邻两轮的前缀都对不上。固定的代价是引用旧消息时看到的是最新群记录，
+    // 但被引用的消息本身仍随 prompt 带入，信息不缺。
     //
-    // 窗口固定取「群内最新 N 条」。以本条消息为起点向前取的话，每个提问者的窗口都不一样
-    // （引用旧消息时更甚），快照按人分叉，等于没做快照。固定的代价是引用旧消息时模型看到
-    // 的是最新群记录而非旧消息之前的记录——记录只用来理解「群里在聊什么」，旧消息本身
-    // 仍在 prompt 里随引用带入，信息不缺。
-    const snapshotKey = `${e.self_id}:${groupId}:${groupContextLength}:${botName}:${groupName}`
-    const cachedSnapshot = groupSnapshotCache.get(snapshotKey)
-    // fetchedAt 是「上次实际拉取时刻」：频率保护看它，内容新旧看 newestMessageId。
-    // dueFetch 区分「没到时间没拉」和「拉了但失败」：成功失败都续期，
-    // 否则 adapter 一抛错就变成每轮都卡在一次超时上。
-    const dueFetch = !cachedSnapshot || Date.now() - cachedSnapshot.fetchedAt >= GROUP_SNAPSHOT_MIN_INTERVAL
-    const chats = dueFetch ? await fetchGroupHistory(e, groupContextLength) : null
-    if (dueFetch && cachedSnapshot) {
-      cachedSnapshot.fetchedAt = Date.now()
-    }
-    // 拉取失败或返回空时 newer 恒为 0，直接落到「沿用旧快照」：缓存既不清空也不缩短。
-    const shouldRebuild = shouldRebuildSnapshot(cachedSnapshot, chats, chats?.length || 0)
-    let publicText
-    if (shouldRebuild) {
-      // 拉取失败或返回空也照样写一份不含记录的快照：群名、群号、群名片本机就有，
-      // 丢了只会让 system 变短、更容易跌破上游门槛。从无到有只会让 system 变一次，代价可接受。
-      const reached = Array.isArray(chats) ? chats : []
-      publicText = formatGroupSnapshotText({ groupName, groupId, botName, chats: reached })
-      cacheGroupSnapshot(snapshotKey, {
-        text: publicText,
-        newestMessageId: reached.length > 0 ? String(reached[reached.length - 1]?.message_id ?? '') : ''
-      })
-    } else {
-      // 冻结期内逐字节取缓存，不重新拼一遍（重拼会引入时区、名片变更等噪声）
-      publicText = cachedSnapshot.text
-    }
+    // 这里每轮重新拉、重新拼，不做冻结：模型必须看见群里刚说的话（ADR-0019）。
+    // 代价是 system 每轮都变，群记录及其之后的历史都不进缓存；人设与工具描述在它前面，
+    // 仍能命中。
+    const chats = await fetchGroupHistory(e, groupContextLength, prepared)
+    const publicText = formatGroupContextText({
+      groupName, groupId, botName, chats: Array.isArray(chats) ? chats : []
+    })
 
-    // 群记录快照是「伪动态」段：冻结期内逐字节不变，前移进 system 才能吃到缓存断点。
-    // 提问者身份仍留在 turnContext，每轮不同也不会污染前缀。
-    // 标签只在出口加：缓存里存的是不带标签的 publicText，逐字节比较不受影响。
+    // 群名、群号、群名片与群记录一起进 system，用 <group_context> 包住：
     // 少了这层边界，system 里一大段「群友说：…」会被模型当成人设的一部分去模仿。
-    result.stable = publicText ? `<group_context>\n${publicText.trimStart()}\n</group_context>` : ''
+    // 提问者身份留在 turnContext，每轮不同也不影响 system 之前那截前缀。
+    result.context = publicText ? `<group_context>\n${publicText.trimStart()}\n</group_context>` : ''
     result.turn = 'Attention, you are currently chatting in a qq group.' +
       `\nThe one who asks you now is ${senderName}(${e.sender.user_id})。`
   } catch (err) {
@@ -332,7 +282,7 @@ async function collectGroupContext(e, settings = {}) {
 /**
  * 把本轮可变内容包成一个整体，交给客户端插到本轮提问之前。
  *
- * 这里只负责 `body` 与 `extraParts`：稳定段里的群记录快照走 `formatGroupSnapshotText`，
+ * 这里只负责 `body` 与 `extraParts`：system 里的群上下文走 `formatGroupContextText`，
  * 那里逐字段转义，不经过本函数。
  *
  * @param {string} [body] 本轮环境正文（群聊：自检提示 + 提问者身份；私聊：身份与场景说明）
@@ -577,21 +527,25 @@ class Core {
         if (claudeTools.length > 0) {
           client.addTools(claudeTools)
         }
-        // 群聊记录、message_id、当前时间、群聊自检提示每轮/每场景都可能变，一律不进 system
-        // ——Anthropic 的缓存断点打在 system 末尾，混进会变的内容整段就缓存不了。
-        const group = await collectGroupContext(e, opt.settings)
+        // message_id、当前时间、群聊自检提示每轮/每场景都可能变，一律不进 system
+        // ——缓存断点打在 system 里的人设末尾，混进会变的内容会让断点永远对不上。
+        const group = await collectGroupContext(e, opt.settings, opt.prepared)
         if (group.enabled) {
           system = system.replaceAll('[name]', group.stableBotName || 'Claude')
         }
-        // 群记录快照拼在 [name] 替换之后：群友聊天正文里的 [name] 字面量不得被换成人设名，
-        // 而缓存断点要一路覆盖到群记录末尾（群记录是伪动态，不再走 turnContext）。
-        if (group.stable) {
-          system += '\n' + group.stable
+        // 群记录拼在 [name] 替换之后：群友聊天正文里的 [name] 字面量不得被换成人设名。
+        // 群名、群号、群名片与群记录一起进 system，用 <group_context> 包住：
+        // 少了这层边界，system 里一大段「群友说：…」会被模型当成人设的一部分去模仿。
+        // 提问者身份留在 turnContext，每轮不同也不影响 system 之前那截前缀。
+        const stableLength = system.length
+        if (group.context) {
+          system += '\n' + group.context
         }
         option.system = system
-        // 断点覆盖人设、规则与群记录快照。上下文注入与自动回复提示在下面才追加
-        // （注入文本每轮可能变，不能进缓存），它们落在断点之后，不参与这块缓存。
-        option.systemStableLength = option.system.length
+        // 群记录每轮都重新拉取、必然变化，不能进缓存断点：稳定段只到人设与规则末尾。
+        // 断点覆盖人设/日期/插件规则，Anthropic 在这里写一条缓存，群记录与动态尾部
+        // 落在断点之后；再往群记录末尾延伸的话，每轮都会写一条永远读不到的缓存。
+        option.systemStableLength = stableLength
         option.turnContext = wrapTurnContext(groupContextBody(group), [
           claudeSystemDynamic,
           buildDynamicSystemSuffix({ replyTimestamps: conversation.replyTimestamps })
@@ -646,17 +600,17 @@ class Core {
         geminiSystemDynamic = systemDynamic || ''
       }
 
-      // system 只放稳定段：人设 → 插件规则 → 群记录快照；
+      // system 只放稳定段：人设 → 插件规则 → 群记录；
       // message_id、当前时间、身份走 turnContext，不参与 system。
       let system = mergeSystemPrompt(opt.system.gemini, e)
 
-      const group = await collectGroupContext(e, opt.settings)
+      const group = await collectGroupContext(e, opt.settings, opt.prepared)
       if (group.enabled) {
         system = system.replaceAll('[name]', group.stableBotName || 'GeminiPro')
       }
-      // 群记录快照拼在 [name] 替换之后、上下文注入之前
-      if (group.stable) {
-        system += '\n' + group.stable
+      // 群记录拼在 [name] 替换之后、上下文注入之前
+      if (group.context) {
+        system += '\n' + group.context
       }
       option.system = system
       option.turnContext = wrapTurnContext(groupContextBody(group), [
@@ -689,15 +643,15 @@ class Core {
       let extraSystemDynamic = '' // 动态段：message_id
       let quotedFailed = false
       const buildResponsesInstructions = async () => {
-        // 稳定段只放人设、插件规则与群记录快照；message_id、当前时间、身份走 turnContext。
-        const group = await collectGroupContext(e, opt.settings)
+        // system 放人设、插件规则与群记录；message_id、当前时间、身份走 turnContext。
+        const group = await collectGroupContext(e, opt.settings, opt.prepared)
         let instructions = mergeSystemPrompt(opt.system.responses || Config.responsesSystemPrompt, e)
         if (group.enabled) {
           instructions = instructions.replaceAll('[name]', group.stableBotName || 'ChatGPT')
         }
-        // 群记录快照在上下文注入之前拼进 system：注入文本来自外部端点、每轮可能变
-        if (group.stable) {
-          instructions += '\n' + group.stable
+        // 群记录在上下文注入之前拼进 system：注入文本来自外部端点、每轮可能变
+        if (group.context) {
+          instructions += '\n' + group.context
         }
         // 上下文注入来自外部端点、每轮可能变，放在稳定段之后
         instructions = await withContextInjection(opt.prepared, Config, instructions, conversation)
@@ -861,15 +815,15 @@ class Core {
       let extraSystemDynamic = '' // 动态段：message_id
       let quotedFailed = false
       const buildOpenAIRequest = async () => {
-        // 稳定段只放人设、插件规则与群记录快照；message_id、当前时间、身份走 turnContext。
-        const group = await collectGroupContext(e, opt.settings)
+        // system 放人设、插件规则与群记录；message_id、当前时间、身份走 turnContext。
+        const group = await collectGroupContext(e, opt.settings, opt.prepared)
         let system = mergeSystemPrompt(promptPrefix, e)
         if (group.enabled) {
           system = system.replaceAll('[name]', group.stableBotName || 'ChatGPT')
         }
-        // 群记录快照在上下文注入之前拼进 system：注入文本来自外部端点、每轮可能变
-        if (group.stable) {
-          system += '\n' + group.stable
+        // 群记录在上下文注入之前拼进 system：注入文本来自外部端点、每轮可能变
+        if (group.context) {
+          system += '\n' + group.context
         }
         // 上下文注入来自外部端点、每轮可能变，放在稳定段之后
         system = await withContextInjection(opt.prepared, Config, system, conversation)

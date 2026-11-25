@@ -1,8 +1,9 @@
 # ADR-0017：把动态内容移出系统提示词的稳定前缀
 
-- 状态：已采纳（2026-11-06，参考实现）；2026-11-09 参考实现追加「群记录快照 + 提问者身份后置」，2026-11-19 移植回本仓
+- 状态：已采纳（2026-11-06，参考实现）；2026-11-09 参考实现追加「群记录快照 + 提问者身份后置」，2026-11-19 移植回本仓；**2026-11-25 决策 4 被 ADR-0019 取代**（群记录改为每轮重取、零滞后）
 - 说明：本文的 token 数、命中率与生产配置都来自参考实现（binbin fork）的部署实测，不是本仓实测。本仓只做到本地回归通过（`npm run check`），真实命中率要部署后看日志。
-- 涉及：`model/core.js`、`utils/groupSnapshot.js`、`client/ClaudeAPIClient.js`、`client/CustomGoogleGeminiClient.js`、`utils/openai/cacheUsage.js`
+- 2026-11-25：决策 4 与文中「群记录快照」相关描述已被 ADR-0019 取代（群记录改为每轮重取、不冻结）。正文保留当时的推理与实测数据。
+- 涉及：`model/core.js`、`client/ClaudeAPIClient.js`、`client/CustomGoogleGeminiClient.js`、`utils/openai/cacheUsage.js`
 
 ## 背景
 
@@ -97,9 +98,9 @@ Gemini 工具返回已通过 `functionResponse` 续接，递归请求不再改�
 - [dsh-qqbot@14d5eef（2026-11-03，0.5.5）](https://github.com/tencent-connect/dsh-qqbot/blob/14d5eef97274e47f34f91dcaa833be994ba2a770/src/prompt/install.ts#L44-L65) 把 section 规则、人设与 extra 和动态 context 背景分开；[deepseek-harness@fcc0ad4](https://github.com/deepseek-ai/deepseek-harness/blob/fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159/packages/core/system-prompt/src/index.ts#L78-L90) 把 context 定义为持久 user-role 快照。本次采纳的正是「动态上下文走 user 角色」这一层，但不照搬其快照持久化策略——本插件每轮重建，不落库。
 - [AstrBot@86c24e8 的 Gemini 测试](https://github.com/AstrBotDevs/AstrBot/blob/86c24e846c0de78830f6a0bc402049edb0f0c671/tests/test_gemini_source.py#L175-L208) 验证 `usage_metadata.cached_content_token_count` 将输入 100、缓存 30 拆分为非缓存 70 / 缓存 30；生产 Gemini 源码未完整核查，不据此断言有无显式缓存。以上布局与观测参考均不证明本插件经任意中转必然命中。
 
-### 2. Claude 的缓存断点打在 system 末尾
+### 2. Claude 的缓存断点打在稳定段末尾
 
-system 现在只剩稳定段，`core.js` 直接把 `option.systemStableLength` 设为整段长度；`ClaudeAPIClient` 据此把 system 切成稳定块并加 `cache_control: { type: 'ephemeral' }`。未传 `systemStableLength` 时保留单块 + 末尾断点的既有兼容行为。
+system 的稳定段是人设、日期与插件规则，`core.js` 把 `option.systemStableLength` 设为这一段的长度；`ClaudeAPIClient` 据此切成「稳定块（带 `cache_control`）+ 之后全部动态内容」两块。群记录每轮重取（ADR-0019），和当前时间、message_id 一样落在断点之后，不再进缓存段。未传 `systemStableLength` 时保留单块 + 末尾断点的既有兼容行为；长度越界收敛到文本长度，不产生空块。
 
 ### 3. 缓存字段解析统一到 `pickCacheUsage()`
 
@@ -117,6 +118,8 @@ system 现在只剩稳定段，`core.js` 直接把 `option.systemStableLength` �
 日志本身也遵守同一条原则：输入/回答/累计缺失时写「未报告」，不拿 0 顶替；分母里若混着本地估算（上游只报命中量、不报输入量），只报命中绝对量、不给百分比——否则会出现「命中率 100%」这种假数字。
 
 ### 4. 群聊记录按群快照，提问者身份排到最后
+
+> 2026-11-25 更新：本决策已被 ADR-0019 取代。群记录不再冻结快照，改为每轮按最新窗口重取；提问者身份仍留在 turnContext。下文保留当时的推理，作为历史与代价记录。
 
 前两处修好后，命中率从 0 升到 88.6%–97%，但 2026-11-07 15:40–19:50 的 89 次调用整体只有
 35.4%，且呈现「同一个人连问有缓存、群里换人就没」的形态。19:32:33 那次命中 86.3%
@@ -176,8 +179,7 @@ system 现在只剩稳定段，`core.js` 直接把 `option.systemStableLength` �
 
 ## 回归
 
-- `test/groupReplyCore.test.mjs`：执行真实 Core 请求组装，检查稳定段（人设、插件规则、群记录快照）的组成与顺序、群提示只走 `turnContext`、除快照外私聊与群聊的 system 逐字一致，以及 0 条历史与超限时的行为保留。快照相关断言：同一群不同提问者共用同一份快照、快照冻结期内不重复拉取、拉取失败/返回空沿用旧快照、名片变化后按新键重建。快照是模块级状态，用例间靠导出的 `clearGroupSnapshotCache()` 隔离。
-- `test/groupContextSnapshot.test.mjs`：快照重建判定的纯函数用例（阈值折算、新增条数计数、失败与空数组一律复用）。
+- `test/groupReplyCore.test.mjs`：请求组装用例（2026-11-25 起断言「每轮按最新窗口重取」与「人设段跨轮逐字一致」，见 ADR-0019）。
 - 参考实现另有一份源码结构守卫（读 `model/core.js` 文本、断言拼接顺序）。本仓不采用：`AGENTS.md` 不默认增加源码文本守卫，且同一批约束已由 `providerContext` / `groupReplyCore` 的请求体断言覆盖。Claude 断点改由 `providerClients` 断言请求里的 `system` 分块。
 - `test/cacheUsage.test.mjs`：锁住既有字段映射与「未提供 vs 明确 0」的区分。
 - `test/providerClients.test.mjs`：真实客户端解析用例，另有四协议本轮上下文插入位置、`usage` 缺失写「未报告」、无可信分母不给百分比、缺缓存字段提示每通道只打一次等日志断言。

@@ -1025,6 +1025,11 @@ export class chatgpt extends plugin {
     }
 
     // 加载相关记忆（V2：按当前问题相关性召回，非最新N条）
+    //
+    // 记忆块**只贴在本轮请求上**：落盘的是用户原始输入（下面的 `userInput`）。把
+    // 「记忆块 + 原文」整段当 user 消息落盘，之后每轮都会重放一遍过时记忆，
+    // 既占 token 又把旧事实当成本轮对话内容，历史还会更早触发裁剪。
+    let memoryBlock = ''
     if (config.enableMemory) {
       try {
         const { buildMemoryPrompt } = await import('../utils/memory/recall.js')
@@ -1035,7 +1040,7 @@ export class chatgpt extends plugin {
           }
         })
         if (memoryPrompt) {
-          prompt = memoryPrompt + '\n\n' + prompt
+          memoryBlock = memoryPrompt
           logger.info(`[Memory] 为用户 ${e.user_id} 召回了 ${memoryPrompt.split('\n').filter(l => l.startsWith('- {')).length} 条相关记忆`)
         }
       } catch (err) {
@@ -1047,6 +1052,10 @@ export class chatgpt extends plugin {
     if (config.paimon_globalInnerOs && previousConversation?.num === 0) {
       prompt += `\n${INNER_OS_BEGIN}${config.paimon_globalInnerOs}${INNER_OS_END}`
     }
+
+    // 落盘用原文（含 innerOs，属既有行为）；记忆块只进本轮请求，用完即弃
+    const userInput = prompt
+    if (memoryBlock) prompt = memoryBlock + '\n\n' + prompt
 
     try {
       if (config.debug) {
@@ -1063,7 +1072,7 @@ export class chatgpt extends plugin {
       // 适配器发送“正在输入”状态
       if (e.send_typing) e.send_typing();
 
-      // 自主回复可能选中较早的消息：引用身份保留在 e，群记录仍取群内最新窗口（全群共用快照）。
+      // 自主回复可能选中较早的消息：引用身份保留在 e，群记录仍取群内最新窗口（每轮重取）。
       const options = automatic && e.isGroup
         ? { groupAutoReply: true, onAnswerRequest, settings: { enableGroupContext: true } }
         : {}
@@ -1107,7 +1116,7 @@ export class chatgpt extends plugin {
       previousConversation.actualProviderId = chatMessage.actualProviderId
       previousConversation.actualProviderVersion = chatMessage.actualProviderVersion
       previousConversation.messages = trimConversation([
-        ...(previousConversation.messages || []), { role: 'user', content: prompt },
+        ...(previousConversation.messages || []), { role: 'user', content: userInput },
         { role: 'assistant', content: chatMessage.text || '' }
       ], config, profile)
       if (!chatMessage.error) {

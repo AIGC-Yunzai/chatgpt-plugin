@@ -796,22 +796,39 @@ test('Responses 只报输入量时，回答与累计写「未报告」', async (
   assert.ok(stats.includes('累计Token(未报告)'), stats)
 })
 
-test('Claude 把缓存断点打在稳定段末尾，动态尾部留作第二块', async () => {
+test('Claude 把缓存断点打在稳定段末尾，群记录与动态尾部留作第二块', async () => {
   const bodies = []
   const client = createClient('claude', async (url, options) => {
     bodies.push(JSON.parse(options.body))
     return Response.json({ role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '回答' }] })
   })
-  const stable = '稳定段\n'
+  const stable = '人设与规则\n'
   await client.sendMessage('问题', { system: stable + '动态尾部', systemStableLength: stable.length })
   assert.deepEqual(bodies[0].system, [
     { type: 'text', text: stable, cache_control: { type: 'ephemeral' } },
     { type: 'text', text: '动态尾部' }
   ])
 
+  // 群记录每轮重取，落在断点之后：只写一条缓存，不用每轮重写快照块
+  const context = '<group_context>群记录</group_context>\n'
+  await client.sendMessage('问题', {
+    system: stable + context + '动态尾部',
+    systemStableLength: stable.length
+  })
+  assert.deepEqual(bodies[1].system, [
+    { type: 'text', text: stable, cache_control: { type: 'ephemeral' } },
+    { type: 'text', text: context + '动态尾部' }
+  ])
+
   // 没给稳定段长度时退化为整段一个断点，保持既有兼容行为
   await client.sendMessage('问题', { system: '整段 system' })
-  assert.deepEqual(bodies[1].system, [
+  assert.deepEqual(bodies[2].system, [
+    { type: 'text', text: '整段 system', cache_control: { type: 'ephemeral' } }
+  ])
+
+  // 长度越界时收敛到文本长度，不产生空块
+  await client.sendMessage('问题', { system: '整段 system', systemStableLength: 999 })
+  assert.deepEqual(bodies[3].system, [
     { type: 'text', text: '整段 system', cache_control: { type: 'ephemeral' } }
   ])
 })

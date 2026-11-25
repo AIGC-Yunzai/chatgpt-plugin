@@ -145,11 +145,10 @@ export class ClaudeAPIClient extends BaseClient {
       // Anthropic 的 prompt caching 必须显式声明断点：不声明，`cache_read_input_tokens`
       // 永远为空，日志里的「缓存命中」恒为 0。
       //
-      // 断点必须落在**稳定段末尾**：本插件的 system 后面还挂着当前时间、message_id 这类
-      // 每轮都变的内容，照 AstrBot 那样直接打在整段末尾会永远对不上。core.js 用
-      // `systemStableLength` 告诉我们稳定段到哪为止，这里据此切成两块；没传时退化为
-      // 单块并把断点打在末尾（与 AstrBot 的 `_apply_explicit_prompt_cache_breakpoints` 一致）。
-      // 低于模型最小可缓存长度时 Anthropic 会直接忽略，不产生额外费用，无需预判长度。
+      // 断点必须落在**稳定段末尾**（人设、日期、插件规则）。本插件的 system 后面还挂着
+      // 群记录、当前时间、message_id 这类每轮都变的内容，照 AstrBot 那样直接打在整段末尾
+      // 会永远对不上。core.js 用 `systemStableLength` 告诉我们稳定段到哪为止；群记录每轮
+      // 重取（ADR-0019），断点不能延伸到它，否则每轮都会写一条永远读不到的缓存。
       const text = String(opt.system)
       const stableLength = Number.isInteger(opt.systemStableLength)
         ? Math.max(0, Math.min(opt.systemStableLength, text.length))
