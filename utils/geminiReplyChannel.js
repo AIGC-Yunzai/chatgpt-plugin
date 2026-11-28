@@ -106,6 +106,42 @@ function extractModelPlainText(parts = []) {
     .join('')
 }
 
+function isFunctionCallTurn(turn) {
+  return turn?.role === 'model' && Array.isArray(turn.parts) && turn.parts.some(part => part?.functionCall)
+}
+
+function isFunctionResponseTurn(turn) {
+  return turn?.role === 'user' && Array.isArray(turn.parts) && turn.parts.some(part => part?.functionResponse)
+}
+
+function cloneToolCallTurn(turn) {
+  const parts = (turn.parts || []).filter(Boolean).map(part => {
+    const cloned = structuredClone(part)
+    if (cloned.functionCall) {
+      const innerSig = cloned.functionCall.thoughtSignature
+      if (innerSig !== undefined) {
+        delete cloned.functionCall.thoughtSignature
+      }
+      if (!cloned.thoughtSignature) {
+        cloned.thoughtSignature = innerSig || SKIP_THOUGHT_SIGNATURE
+      }
+    }
+    return cloned
+  })
+  return { role: 'model', parts }
+}
+
+function cloneToolResponseTurn(turn) {
+  const parts = (turn.parts || []).filter(Boolean).map(part => {
+    const cloned = structuredClone(part)
+    if (cloned.functionResponse && cloned.functionResponse.thoughtSignature !== undefined) {
+      delete cloned.functionResponse.thoughtSignature
+    }
+    return cloned
+  })
+  return { role: 'user', parts }
+}
+
 function makeSyncPair(prompts, { userInput, contextInjection } = {}) {
   const content = {
     status: 'ready',
@@ -200,18 +236,21 @@ export function projectReplyChannelContents({ contents = [], systemMessage = '',
     return projected
   }
 
-  if (contents.length === 1) {
-    const firstUser = extractUserTurnParts(contents[0].parts)
-    projected.push(...makeSyncPair(prompts, { userInput: firstUser.text, contextInjection }))
-    if (firstUser.inlineParts.length > 0) {
-      projected.push({ role: 'user', parts: firstUser.inlineParts })
+  // 找到最后一个普通 user 轮（非真实工具返回），将本轮同步节点（含 contextInjection）稳定挂在其后；
+  // 这样无论单轮、多轮还是首轮/次轮工具回调，前缀均保持逐字节一致且工具回调末尾不重复追加同步节点。
+  let lastPlainUserIndex = -1
+  for (let i = contents.length - 1; i >= 0; i--) {
+    if (contents[i]?.role === 'user' && !isFunctionResponseTurn(contents[i])) {
+      lastPlainUserIndex = i
+      break
     }
-    return projected
   }
 
-  // 多轮历史：首条 user 轮走同步节点（保持静态基线跨轮逐字节不变）
   const firstUser = extractUserTurnParts(contents[0].parts)
-  projected.push(...makeSyncPair(prompts, { userInput: firstUser.text }))
+  projected.push(...makeSyncPair(prompts, {
+    userInput: firstUser.text,
+    ...(lastPlainUserIndex === 0 ? { contextInjection } : {})
+  }))
   if (firstUser.inlineParts.length > 0) {
     projected.push({ role: 'user', parts: firstUser.inlineParts })
   }
@@ -219,19 +258,25 @@ export function projectReplyChannelContents({ contents = [], systemMessage = '',
   for (let i = 1; i < contents.length; i++) {
     const turn = contents[i]
     if (turn.role === 'model') {
-      const modelText = extractModelPlainText(turn.parts)
-      projected.push({
-        role: 'model',
-        parts: [
-          {
-            functionCall: {
-              name: REPLY_CHANNEL_TOOL_NAME,
-              args: { game_content: modelText }
-            },
-            thoughtSignature: SKIP_THOUGHT_SIGNATURE
-          }
-        ]
-      })
+      if (isFunctionCallTurn(turn)) {
+        projected.push(cloneToolCallTurn(turn))
+      } else {
+        const modelText = extractModelPlainText(turn.parts)
+        projected.push({
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                name: REPLY_CHANNEL_TOOL_NAME,
+                args: { game_content: modelText }
+              },
+              thoughtSignature: SKIP_THOUGHT_SIGNATURE
+            }
+          ]
+        })
+      }
+    } else if (isFunctionResponseTurn(turn)) {
+      projected.push(cloneToolResponseTurn(turn))
     } else {
       const userTurn = extractUserTurnParts(turn.parts)
       projected.push({
@@ -251,10 +296,12 @@ export function projectReplyChannelContents({ contents = [], systemMessage = '',
       if (userTurn.inlineParts.length > 0) {
         projected.push({ role: 'user', parts: userTurn.inlineParts })
       }
+      if (i === lastPlainUserIndex) {
+        projected.push(...makeSyncPair(prompts, { contextInjection }))
+      }
     }
   }
 
-  projected.push(...makeSyncPair(prompts, { contextInjection }))
   return projected
 }
 

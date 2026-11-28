@@ -5,6 +5,7 @@ import _ from 'lodash'
 import { sendToolCallForwardMsg, sendToolRoundTextForwardMsg } from '../utils/toolForward.js'
 import { normalizeModelText, extractThinkTags } from '../utils/thinking.js'
 import {
+  REPLY_CHANNEL_CONTEXT_TOOL_NAME,
   REPLY_CHANNEL_SYSTEM_INSTRUCTION,
   REPLY_CHANNEL_TOOL_NAME,
   buildReplyChannelToolDeclarations,
@@ -319,11 +320,12 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       body.tools.push({
         functionDeclarations: [...realDeclarations, ...protocolDeclarations]
       })
+      const forceReplyOnly = realDeclarations.length === 0 || opt.toolMode === 'NONE'
       delete opt.toolMode
       body.toolConfig = {
-        functionCallingConfig: realDeclarations.length > 0
-          ? { mode: 'ANY' }
-          : { mode: 'ANY', allowedFunctionNames: [REPLY_CHANNEL_TOOL_NAME] }
+        functionCallingConfig: forceReplyOnly
+          ? { mode: 'ANY', allowedFunctionNames: [REPLY_CHANNEL_TOOL_NAME] }
+          : { mode: 'ANY' }
       }
     } else {
       if (systemMessage) {
@@ -477,53 +479,74 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
     }
     // todo 空回复也可以重试
     const allFunctionCallParts = responseContent?.parts?.filter(i => i.functionCall) || []
-    if (useReplyChannel && allFunctionCallParts.length > 0) {
-      const soliumbraParts = allFunctionCallParts.filter(i => i.functionCall.name === REPLY_CHANNEL_TOOL_NAME)
-      const realToolParts = allFunctionCallParts.filter(i => i.functionCall.name !== REPLY_CHANNEL_TOOL_NAME)
-      if (soliumbraParts.length > 0 && realToolParts.length === 0) {
-        const unpacked = unwrapSoliumbraReply(soliumbraParts[0].functionCall.args)
-        const handled = handleSearchResponse(_.cloneDeep(responseContent))
-        const thinkingSegments = [handled.thinking, unpacked.thinking].filter(Boolean)
-        let finalText = unpacked.text
+    const soliumbraParts = useReplyChannel
+      ? allFunctionCallParts.filter(i => i.functionCall.name === REPLY_CHANNEL_TOOL_NAME)
+      : []
+    const contextVirtualParts = useReplyChannel
+      ? allFunctionCallParts.filter(i => i.functionCall.name === REPLY_CHANNEL_CONTEXT_TOOL_NAME)
+      : []
+    const realToolCallParts = useReplyChannel
+      ? allFunctionCallParts.filter(i => !isReplyChannelVirtualToolName(i.functionCall.name))
+      : allFunctionCallParts
 
-        if (!unpacked.ok) {
-          logger.warn('[ChatGPT][Gemini] 回复通道协议 soliumbra_reply 参数缺失或 game_content 为空，尝试回退到同轮普通文本')
-          const fallback = extractThinkTags(handled.final)
-          if (fallback.thinking) thinkingSegments.push(fallback.thinking)
-          if (fallback.text) {
-            finalText = fallback.text
-          } else {
-            throw new Error('Gemini 回复通道协议解包失败：soliumbra_reply 缺少有效 game_content 且无可用普通文本回退')
-          }
-        }
+    if (useReplyChannel && soliumbraParts.length > 0 && realToolCallParts.length === 0) {
+      const { finalText, thinkingText } = resolveReplyChannelFinal(soliumbraParts[0], responseContent)
+      await this.upsertMessage(getMessageForSave(thisMessage))
+      await this.upsertMessage({
+        role: 'model',
+        parts: [{ text: finalText }],
+        id: idModel,
+        parentMessageId: idThis
+      })
+      return {
+        text: finalText,
+        thinking_text: thinkingText,
+        conversationId: '',
+        parentMessageId: idThis,
+        id: idModel
+      }
+    }
 
+    // 仅调用协议虚拟工具 context（无真实工具、无 soliumbra_reply）：不执行、不落库，尝试回退同轮普通文本或抛错
+    if (useReplyChannel && contextVirtualParts.length > 0 && realToolCallParts.length === 0 && soliumbraParts.length === 0) {
+      logger.warn('[ChatGPT][Gemini] 回复通道协议收到未预期的虚拟工具 context 调用，已拦截且不写入历史')
+      const handled = handleSearchResponse(_.cloneDeep(responseContent))
+      const fallback = extractThinkTags(handled.final)
+      const thinkingSegments = [handled.thinking, fallback.thinking].filter(Boolean)
+      if (fallback.text) {
         await this.upsertMessage(getMessageForSave(thisMessage))
         await this.upsertMessage({
           role: 'model',
-          parts: [{ text: finalText }],
+          parts: [{ text: fallback.text }],
           id: idModel,
           parentMessageId: idThis
         })
         return {
-          text: finalText,
+          text: fallback.text,
           thinking_text: thinkingSegments.join('\n'),
           conversationId: '',
           parentMessageId: idThis,
           id: idModel
         }
       }
+      throw new Error('Gemini 回复通道协议异常：模型仅调用虚拟工具 context 且无可用普通文本回退')
     }
 
-    if (allFunctionCallParts.length > 0) {
+    if (realToolCallParts.length > 0) {
+      const hasConcurrentSoliumbra = useReplyChannel && soliumbraParts.length > 0
+      // 同轮并发先校验解包（纯内存无副作用），若 soliumbra_reply 畸形且无文本回退则直接抛错，避免执行真实工具后落库断链
+      const concurrentFinal = hasConcurrentSoliumbra
+        ? resolveReplyChannelFinal(soliumbraParts[0], responseContent)
+        : null
       this.onToolStart()
-      const toolNames = responseContent.parts.filter(i => i.functionCall).map(i => i.functionCall.name);
+      const toolNames = realToolCallParts.map(i => i.functionCall.name);
       /** 工具调用最大轮次数 */
       const maxToolRounds = Config.llm_maxToolRounds
       // 最多允许连续 maxToolRounds 轮工具调用，不限制单次并行调用的工具数量
       // 注意：不再按工具名判断"重复调用"，同一工具不同 action 是合法场景（如 scheduleGroupTask 的 list→remove）
       const toolLimitReached = opt.toolChain.depth >= maxToolRounds;
-      // functionCall - 提取所有的 functionCall 部分（保留原始顺序）
-      const functionCallParts = responseContent.parts.filter(i => i.functionCall)
+      // functionCall - 提取所有的真实工具 functionCall 部分（保留原始顺序，排除终结回复工具）
+      const functionCallParts = realToolCallParts
       const functionCall = functionCallParts.map(i => i.functionCall)
 
       // 提取 thoughtSignatures - 按照文档规则处理
@@ -535,8 +558,10 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
         .filter(sig => sig !== undefined && sig !== null)
 
       // 工具轮附带文本：归一化后以合并转发立即单独外发，不再裸发群消息；
-      // 独白/思考标签会被重归类进 thinking 通道，不丢失内容
-      const replyText = responseContent.parts.find(i => i.text && i.thought !== true)?.text
+      // 同轮并发含 soliumbra_reply 时直接作为终结轮处理，不触发中间轮文本转发
+      const replyText = hasConcurrentSoliumbra
+        ? ''
+        : responseContent.parts.find(i => i.text && i.thought !== true)?.text
       let roundThinking = ''
       if (replyText && replyText.trim()) {
         const normalized = normalizeModelText(replyText, {
@@ -620,6 +645,45 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
         fcResults.push(functionResponse)
       }
       sendToolCallForwardMsg(this.e, toolForwardRecords, 'Gemini工具调用与返回')
+
+      // 同轮并发（真实工具 + soliumbra_reply）：静默执行真实工具后直接解包结束，不再发起额外 HTTP 请求；
+      // 落库闭合为 model(真实工具调用) -> user(真实工具返回) -> model(解包正文) 三段链，防止下轮剥离孤儿调用
+      if (hasConcurrentSoliumbra) {
+        const { finalText, thinkingText, handled } = concurrentFinal
+        const realOnlyParts = (handled.responseContent?.parts || []).filter(
+          part => !isReplyChannelVirtualToolName(part?.functionCall?.name)
+        )
+        const idToolResp = crypto.randomUUID()
+        const idFinalModel = crypto.randomUUID()
+
+        await this.upsertMessage(getMessageForSave(thisMessage))
+        await this.upsertMessage({
+          role: 'model',
+          parts: realOnlyParts,
+          id: idModel,
+          parentMessageId: idThis
+        })
+        await this.upsertMessage({
+          role: 'user',
+          parts: fcResults.map(fr => ({ functionResponse: fr })),
+          id: idToolResp,
+          parentMessageId: idModel
+        })
+        await this.upsertMessage({
+          role: 'model',
+          parts: [{ text: finalText }],
+          id: idFinalModel,
+          parentMessageId: idToolResp
+        })
+        return {
+          text: finalText,
+          thinking_text: thinkingText,
+          conversationId: '',
+          parentMessageId: idToolResp,
+          id: idFinalModel
+        }
+      }
+
       // 工具回调轮不携带媒体：摘掉 media/medias 避免把整段 base64 复制进递归调用；
       // 本轮原始内容必须带下去，它用于回填到最初那一轮，与回调轮本身无关
       const { media: _media, medias: _medias, ...optWithoutMedia } = opt
@@ -632,25 +696,37 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
         calledTools: [...opt.toolChain.calledTools, ...toolNames]
       };
 
-      // 达到工具调用上限时，强制下一轮不使用工具，让模型必须生成文本回复
+      // 达到工具调用上限时：统一通过 toolMode='NONE' 传递信号（普通模式禁用工具；回复通道协议收紧为仅允许终结回复工具）
       if (toolLimitReached) {
-        logger.warn(`Gemini工具调用已达最大轮次上限 ${maxToolRounds} 轮，强制下一轮不使用工具`)
+        if (useReplyChannel) {
+          logger.warn(`[ChatGPT][Gemini] 回复通道协议工具调用已达最大轮次上限 ${maxToolRounds} 轮，收紧下一轮仅允许调用 ${REPLY_CHANNEL_TOOL_NAME}`)
+        } else {
+          logger.warn(`Gemini工具调用已达最大轮次上限 ${maxToolRounds} 轮，强制下一轮不使用工具`)
+        }
         responseOpt.toolMode = 'NONE'
       }
 
-      // 添加明确的系统指示
-      const toolResultPrefix = "以下是工具调用的结果，请直接回答用户，不要再次调用工具：\n\n";
-      if (responseOpt.system) {
-        responseOpt.system = toolResultPrefix + responseOpt.system;
-      } else {
-        responseOpt.system = toolResultPrefix;
+      // 开启回复通道协议时不向 system 拼接“不要再次调用工具”，保持静态基线纯净并允许 soliumbra_reply 收尾
+      if (!useReplyChannel) {
+        const toolResultPrefix = "以下是工具调用的结果，请直接回答用户，不要再次调用工具：\n\n";
+        if (responseOpt.system) {
+          responseOpt.system = toolResultPrefix + responseOpt.system;
+        } else {
+          responseOpt.system = toolResultPrefix;
+        }
       }
 
       // 递归直到返回text
-      // 先把这轮的消息存下来
+      // 先把这轮的消息存下来（开启协议时过滤虚拟工具调用，禁止 context/soliumbra_reply 落库）
       await this.upsertMessage(getMessageForSave(thisMessage))
       const handled = handleSearchResponse(responseContent)
       responseContent = handled.responseContent
+      if (useReplyChannel && Array.isArray(responseContent?.parts)) {
+        responseContent = {
+          ...responseContent,
+          parts: responseContent.parts.filter(part => !isReplyChannelVirtualToolName(part?.functionCall?.name))
+        }
+      }
       const respMessage = Object.assign(responseContent, {
         id: idModel,
         parentMessageId: idThis
@@ -849,6 +925,34 @@ function stripGeminiFunctionCallParts(content) {
   return {
     ...content,
     parts
+  }
+}
+
+function isReplyChannelVirtualToolName(name) {
+  return name === REPLY_CHANNEL_TOOL_NAME || name === REPLY_CHANNEL_CONTEXT_TOOL_NAME
+}
+
+function resolveReplyChannelFinal(soliumbraPart, content) {
+  const unpacked = unwrapSoliumbraReply(soliumbraPart.functionCall.args)
+  const handled = handleSearchResponse(_.cloneDeep(content))
+  const thinkingSegments = [handled.thinking, unpacked.thinking].filter(Boolean)
+  let finalText = unpacked.text
+
+  if (!unpacked.ok) {
+    logger.warn('[ChatGPT][Gemini] 回复通道协议 soliumbra_reply 参数缺失或 game_content 为空，尝试回退到同轮普通文本')
+    const fallback = extractThinkTags(handled.final)
+    if (fallback.thinking) thinkingSegments.push(fallback.thinking)
+    if (fallback.text) {
+      finalText = fallback.text
+    } else {
+      throw new Error('Gemini 回复通道协议解包失败：soliumbra_reply 缺少有效 game_content 且无可用普通文本回退')
+    }
+  }
+
+  return {
+    finalText,
+    thinkingText: thinkingSegments.join('\n'),
+    handled
   }
 }
 
