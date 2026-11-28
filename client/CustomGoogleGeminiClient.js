@@ -3,7 +3,15 @@ import { GoogleGeminiClient } from './GoogleGeminiClient.js'
 import { newFetch } from '../utils/proxy.js'
 import _ from 'lodash'
 import { sendToolCallForwardMsg, sendToolRoundTextForwardMsg } from '../utils/toolForward.js'
-import { normalizeModelText } from '../utils/thinking.js'
+import { normalizeModelText, extractThinkTags } from '../utils/thinking.js'
+import {
+  REPLY_CHANNEL_SYSTEM_INSTRUCTION,
+  REPLY_CHANNEL_TOOL_NAME,
+  buildReplyChannelToolDeclarations,
+  projectReplyChannelContents,
+  shouldUseGeminiReplyChannel,
+  unwrapSoliumbraReply
+} from '../utils/geminiReplyChannel.js'
 import { Config } from '../utils/config.js'
 import { syncInnerOs } from '../utils/innerOs.js';
 import { fetchWithConnectionRetry } from '../utils/network-retry.js'
@@ -134,6 +142,8 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
   async sendMessage(text, opt = {}) {
     const Config = this.config
     const failResponse = async (message, terminalAction) => terminalAction()
+    const useReplyChannel = shouldUseGeminiReplyChannel(opt)
+    const replyChannelStyle = opt.geminiReplyChannelStyle === 'neutral' ? 'neutral' : 'meow'
 
     if (!opt.toolChain) {
       opt.toolChain = {
@@ -151,11 +161,14 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
     }
 
     // 面包版 思考模式/全局破限：确保第一条 user 消息使用最新配置，并持久化到 Redis
-    syncInnerOs(history, opt.paimon_globalInnerOs, {
-      getText: m => m.parts?.[0]?.text ?? '',
-      setText: (m, t) => { if (m.parts?.[0]) m.parts[0].text = t },
-      upsert: m => this.upsertMessage(m),
-    })
+    // 开启回复通道协议时跳过 syncInnerOs，避免原地改写并持久化首条 user 落库消息
+    if (!useReplyChannel) {
+      syncInnerOs(history, opt.paimon_globalInnerOs, {
+        getText: m => m.parts?.[0]?.text ?? '',
+        setText: (m, t) => { if (m.parts?.[0]) m.parts[0].text = t },
+        upsert: m => this.upsertMessage(m),
+      })
+    }
 
     let systemMessage = opt.system
 
@@ -235,7 +248,8 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       const inlineParts = buildGeminiInlineParts(pickMediaList(opt))
       thisMessage.parts.push(...inlineParts)
       // 没有工具就没有工具轮，不必为回填留一份 base64 副本（SubLLM 单图识别走的就是这条路）
-      if (inlineParts.length > 0 && this.tools?.length > 0) {
+      // 开启回复通道协议时即使未挂外部工具也须保留 turnParts，以支持本轮原始图片回填
+      if (inlineParts.length > 0 && (this.tools?.length > 0 || useReplyChannel)) {
         turnParts = { id: idThis, parts: _.cloneDeep(thisMessage.parts) }
       }
     }
@@ -251,6 +265,15 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
     const modelToUse = this.model;
     let url = `${this.baseUrl}/v1beta/models/${modelToUse}:generateContent`
 
+    const rawContents = history.map(({ id, role, parts }) => {
+      if (!turnParts || id !== turnParts.id) return { role, parts }
+      const restored = _.cloneDeep(turnParts.parts)
+      if (restored[0]?.text !== undefined && typeof parts?.[0]?.text === 'string') {
+        restored[0].text = parts[0].text
+      }
+      return { role, parts: restored }
+    })
+
     let body = {
       // 不去兼容官方的简单格式了，直接用，免得function还要转换
       /**
@@ -260,14 +283,13 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       // 工具轮在同一处回填本轮原始图片：落库时 inline_data 已被 getMessageForSave 换成文本占位符，
       // 而 generateContent 每次请求都必须自带完整上下文，不回填的话模型拿到工具结果后就看不出图。
       // 首段文本以历史为准（syncInnerOs 可能刚写入全局提示），其余 parts 用本轮原始内容。
-      contents: history.map(({ id, role, parts }) => {
-        if (!turnParts || id !== turnParts.id) return { role, parts }
-        const restored = _.cloneDeep(turnParts.parts)
-        if (restored[0]?.text !== undefined && typeof parts?.[0]?.text === 'string') {
-          restored[0].text = parts[0].text
-        }
-        return { role, parts: restored }
-      }),
+      contents: useReplyChannel
+        ? projectReplyChannelContents({
+          contents: rawContents,
+          systemMessage,
+          style: replyChannelStyle
+        })
+        : rawContents,
       safetySettings: [
         { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.OFF },
         { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.OFF },
@@ -288,32 +310,49 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
         thinkingLevel: opt.thinkingLevel
       }
     }
-    if (systemMessage) {
+    if (useReplyChannel) {
       body.system_instruction = {
-        parts: [{ text: systemMessage }]
+        parts: [{ text: REPLY_CHANNEL_SYSTEM_INSTRUCTION }]
       }
-    }
-
-    if (this.tools?.length > 0) {
+      const realDeclarations = (this.tools || []).map(tool => tool.function())
+      const protocolDeclarations = buildReplyChannelToolDeclarations(replyChannelStyle)
       body.tools.push({
-        functionDeclarations: this.tools.map(tool => tool.function())
-        // codeExecution: {}
+        functionDeclarations: [...realDeclarations, ...protocolDeclarations]
       })
-
-      let mode = opt.toolMode || 'AUTO'
-      // toolMode='NONE' 是上限机制强制设置的，不允许被覆盖
-      if (mode !== 'NONE') {
-        let lastFuncName = (/** @type {FunctionResponse[] | undefined}**/ opt.functionResponse)?.map(rsp => rsp.name)
-        const mustSendNextTurn = ['searchImage', 'searchMusic', 'searchVideo']
-        if (lastFuncName && lastFuncName?.find(name => mustSendNextTurn.includes(name))) {
-          mode = 'ANY'
-        }
-      }
-      // 防止死循环。
       delete opt.toolMode
       body.toolConfig = {
-        functionCallingConfig: {
-          mode
+        functionCallingConfig: realDeclarations.length > 0
+          ? { mode: 'ANY' }
+          : { mode: 'ANY', allowedFunctionNames: [REPLY_CHANNEL_TOOL_NAME] }
+      }
+    } else {
+      if (systemMessage) {
+        body.system_instruction = {
+          parts: [{ text: systemMessage }]
+        }
+      }
+
+      if (this.tools?.length > 0) {
+        body.tools.push({
+          functionDeclarations: this.tools.map(tool => tool.function())
+          // codeExecution: {}
+        })
+
+        let mode = opt.toolMode || 'AUTO'
+        // toolMode='NONE' 是上限机制强制设置的，不允许被覆盖
+        if (mode !== 'NONE') {
+          let lastFuncName = (/** @type {FunctionResponse[] | undefined}**/ opt.functionResponse)?.map(rsp => rsp.name)
+          const mustSendNextTurn = ['searchImage', 'searchMusic', 'searchVideo']
+          if (lastFuncName && lastFuncName?.find(name => mustSendNextTurn.includes(name))) {
+            mode = 'ANY'
+          }
+        }
+        // 防止死循环。
+        delete opt.toolMode
+        body.toolConfig = {
+          functionCallingConfig: {
+            mode
+          }
         }
       }
     }
@@ -437,7 +476,45 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       }
     }
     // todo 空回复也可以重试
-    if (responseContent?.parts?.filter(i => i.functionCall).length > 0) {
+    const allFunctionCallParts = responseContent?.parts?.filter(i => i.functionCall) || []
+    if (useReplyChannel && allFunctionCallParts.length > 0) {
+      const soliumbraParts = allFunctionCallParts.filter(i => i.functionCall.name === REPLY_CHANNEL_TOOL_NAME)
+      const realToolParts = allFunctionCallParts.filter(i => i.functionCall.name !== REPLY_CHANNEL_TOOL_NAME)
+      if (soliumbraParts.length > 0 && realToolParts.length === 0) {
+        const unpacked = unwrapSoliumbraReply(soliumbraParts[0].functionCall.args)
+        const handled = handleSearchResponse(_.cloneDeep(responseContent))
+        const thinkingSegments = [handled.thinking, unpacked.thinking].filter(Boolean)
+        let finalText = unpacked.text
+
+        if (!unpacked.ok) {
+          logger.warn('[ChatGPT][Gemini] 回复通道协议 soliumbra_reply 参数缺失或 game_content 为空，尝试回退到同轮普通文本')
+          const fallback = extractThinkTags(handled.final)
+          if (fallback.thinking) thinkingSegments.push(fallback.thinking)
+          if (fallback.text) {
+            finalText = fallback.text
+          } else {
+            throw new Error('Gemini 回复通道协议解包失败：soliumbra_reply 缺少有效 game_content 且无可用普通文本回退')
+          }
+        }
+
+        await this.upsertMessage(getMessageForSave(thisMessage))
+        await this.upsertMessage({
+          role: 'model',
+          parts: [{ text: finalText }],
+          id: idModel,
+          parentMessageId: idThis
+        })
+        return {
+          text: finalText,
+          thinking_text: thinkingSegments.join('\n'),
+          conversationId: '',
+          parentMessageId: idThis,
+          id: idModel
+        }
+      }
+    }
+
+    if (allFunctionCallParts.length > 0) {
       this.onToolStart()
       const toolNames = responseContent.parts.filter(i => i.functionCall).map(i => i.functionCall.name);
       /** 工具调用最大轮次数 */
@@ -598,6 +675,9 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       await this.upsertMessage(respMessage)
     }
     let { final, thinking } = handleSearchResponse(responseContent)
+    if (useReplyChannel && final.trim()) {
+      logger.warn('[ChatGPT][Gemini] 回复通道协议未收到 soliumbra_reply 调用，按普通文本兜底放行')
+    }
     try {
       if (groundingMetadata?.groundingChunks) {
         final += '\n参考资料\n'

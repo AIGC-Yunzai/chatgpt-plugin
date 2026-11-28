@@ -441,7 +441,7 @@ class Core {
         codeExecution: !opt.disableTools && Config.geminiEnableCodeExecution, // Gemini 原生代码执行，开启后无法使用智能模式，默认关闭
         paimon_globalInnerOs: Config.paimon_globalInnerOs,
         thinkingLevel: Config.geminiThinkingLevel || '',
-        geminiReplyChannel: Boolean(Config.geminiReplyChannel),
+        geminiReplyChannel: !opt.disableTools && Boolean(Config.geminiReplyChannel),
         geminiReplyChannelStyle: Config.geminiReplyChannelStyle === 'neutral' ? 'neutral' : 'meow'
       }
 

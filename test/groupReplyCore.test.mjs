@@ -147,16 +147,24 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
   })
 
   test(`${provider} 显式禁用本地和内置 tools，保留普通提示词与模型参数`, async () => {
-    const result = await core.sendMessage('问题', {}, provider, event, { disableTools: true })
-    assert.equal(result.text, '正常回复')
-    const request = requests.at(-1)
-    assert.deepEqual(request.tools, [])
-    assert.equal(request.options.completionParams?.tools, undefined)
-    assert.equal(request.options.search || false, false)
-    assert.equal(request.options.codeExecution || false, false)
-    assert.equal(Config.smartMode, true)
-    if (provider === 'api') assert.match(request.options.systemMessage, /^You are 测试称呼 /)
-    assert.ok(request.options.system || request.options.systemMessage || request.options.instructions)
+    const geminiRow = Config.getConfig().modelProviders.gemini[0]
+    const prevReplyChannel = geminiRow.geminiReplyChannel
+    if (provider === 'gemini') geminiRow.geminiReplyChannel = true
+    try {
+      const result = await core.sendMessage('问题', {}, provider, event, { disableTools: true })
+      assert.equal(result.text, '正常回复')
+      const request = requests.at(-1)
+      assert.deepEqual(request.tools, [])
+      assert.equal(request.options.completionParams?.tools, undefined)
+      assert.equal(request.options.search || false, false)
+      assert.equal(request.options.codeExecution || false, false)
+      if (provider === 'gemini') assert.equal(request.options.geminiReplyChannel, false)
+      assert.equal(Config.smartMode, true)
+      if (provider === 'api') assert.match(request.options.systemMessage, /^You are 测试称呼 /)
+      assert.ok(request.options.system || request.options.systemMessage || request.options.instructions)
+    } finally {
+      geminiRow.geminiReplyChannel = prevReplyChannel
+    }
   })
 
   test(`${provider} 判断使用独立系统提示词且不带 tools`, async () => {
