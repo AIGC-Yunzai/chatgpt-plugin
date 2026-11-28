@@ -139,12 +139,15 @@ function cloneToolResponseTurn(turn) {
   return { role: 'user', parts }
 }
 
-function makeSyncPair(prompts, { userInput } = {}) {
+function makeSyncPair(prompts, { userInput, contextInjection } = {}) {
   const content = {
     status: 'ready',
     instruction: prompts.syncInstruction
   }
   if (userInput !== undefined) content.user_input = userInput
+  if (typeof contextInjection === 'string' && contextInjection.trim()) {
+    content.context_injection = contextInjection
+  }
 
   return [
     {
@@ -182,11 +185,12 @@ function makeSyncPair(prompts, { userInput } = {}) {
  * @param {{
  *   contents: Array<{ role: string, parts: Array<object> }>,
  *   systemMessage?: string,
- *   style?: 'meow' | 'neutral'
+ *   style?: 'meow' | 'neutral',
+ *   contextInjection?: string
  * }} params
  * @returns {Array<{ role: string, parts: Array<object> }>}
  */
-export function projectReplyChannelContents({ contents = [], systemMessage = '', style = 'meow' }) {
+export function projectReplyChannelContents({ contents = [], systemMessage = '', style = 'meow', contextInjection = '' }) {
   const prompts = STYLE_PROMPTS[normalizeGeminiReplyChannelStyle(style)]
   const projected = [
     {
@@ -227,7 +231,7 @@ export function projectReplyChannelContents({ contents = [], systemMessage = '',
   ]
 
   if (contents.length === 0) {
-    projected.push(...makeSyncPair(prompts))
+    projected.push(...makeSyncPair(prompts, { contextInjection }))
     return projected
   }
 
@@ -242,7 +246,10 @@ export function projectReplyChannelContents({ contents = [], systemMessage = '',
   }
 
   const firstUser = extractUserTurnParts(contents[0].parts)
-  projected.push(...makeSyncPair(prompts, { userInput: firstUser.text }))
+  projected.push(...makeSyncPair(prompts, {
+    userInput: firstUser.text,
+    ...(lastPlainUserIndex === 0 ? { contextInjection } : {})
+  }))
   if (firstUser.inlineParts.length > 0) {
     projected.push({ role: 'user', parts: firstUser.inlineParts })
   }
@@ -289,7 +296,7 @@ export function projectReplyChannelContents({ contents = [], systemMessage = '',
         projected.push({ role: 'user', parts: userTurn.inlineParts })
       }
       if (i === lastPlainUserIndex) {
-        projected.push(...makeSyncPair(prompts))
+        projected.push(...makeSyncPair(prompts, { contextInjection }))
       }
     }
   }

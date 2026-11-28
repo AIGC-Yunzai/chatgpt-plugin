@@ -495,3 +495,197 @@ test('Core 进入 Gemini 路径按命中条目透传回复通道协议配置且�
     cfg.modelProviders.gemini = originalGemini
   }
 })
+
+test('Core Gemini 开启回复通道协议时将 session 与 turn 上下文注入下沉为独立选项，关闭或旁路及非 Gemini 维持原行为', async t => {
+  const cfg = Config.getConfig()
+  const originalGemini = structuredClone(cfg.modelProviders.gemini)
+  const prevEnableHooks = cfg.enableHooks
+  const prevHookServers = cfg.hookServers
+  const prevFetch = globalThis.fetch
+
+  const hookUrlSession = 'http://hook.local/session'
+  const hookUrlTurn = 'http://hook.local/turn'
+  globalThis.fetch = async url => {
+    if (String(url) === hookUrlSession) return new Response('【会话首轮注入】欢迎来到测试世界', { status: 200 })
+    if (String(url) === hookUrlTurn) return new Response('【每轮注入】当前天气晴', { status: 200 })
+    throw new Error(`未预期的 fetch: ${url}`)
+  }
+  cfg.enableHooks = true
+  cfg.hookServers = JSON.stringify([
+    { enabled: true, url: hookUrlSession, when: 'session' },
+    { enabled: true, url: hookUrlTurn, when: 'turn' }
+  ])
+  cfg.modelProviders.gemini.push(
+    {
+      ...providerDefaults.gemini,
+      id: 'gemini-sink-on',
+      name: 'gemini-sink-on',
+      geminiKey: 'test-key',
+      geminiModel: 'gemini-2.5-pro',
+      geminiPrompt: '固定静态设定',
+      geminiEnableGoogleSearch: false,
+      geminiEnableCodeExecution: false,
+      geminiReplyChannel: true,
+      geminiReplyChannelStyle: 'meow'
+    },
+    {
+      ...providerDefaults.gemini,
+      id: 'gemini-sink-search',
+      name: 'gemini-sink-search',
+      geminiKey: 'test-key',
+      geminiModel: 'gemini-2.5-pro',
+      geminiPrompt: '固定静态设定',
+      geminiEnableGoogleSearch: true,
+      geminiEnableCodeExecution: false,
+      geminiReplyChannel: true
+    },
+    {
+      ...providerDefaults.gemini,
+      id: 'gemini-sink-code',
+      name: 'gemini-sink-code',
+      geminiKey: 'test-key',
+      geminiModel: 'gemini-2.5-pro',
+      geminiPrompt: '固定静态设定',
+      geminiEnableGoogleSearch: false,
+      geminiEnableCodeExecution: true,
+      geminiReplyChannel: true
+    }
+  )
+
+  t.after(() => {
+    cfg.modelProviders.gemini = originalGemini
+    cfg.enableHooks = prevEnableHooks
+    cfg.hookServers = prevHookServers
+    globalThis.fetch = prevFetch
+  })
+
+  const expectedFullInjection = '【会话首轮注入】欢迎来到测试世界\n\n【每轮注入】当前天气晴'
+
+  // 1) 开启协议且无旁路：整份注入（含 session + turn）走 option.contextInjection，不进 option.system
+  await core.sendMessage('你好', { isNewConversation: true }, 'gemini-sink-on', event, { enableSmart: false })
+  const onReq = requests.at(-1)
+  assert.equal(onReq.options.contextInjection, expectedFullInjection)
+  assert.ok(!onReq.options.system.includes('【会话首轮注入】'), '开启协议时 session 注入不得拼进 option.system')
+  assert.ok(!onReq.options.system.includes('【每轮注入】'), '开启协议时 turn 注入不得拼进 option.system')
+
+  // 2) disableTools / search / codeExecution 旁路与协议关闭：照常追加进 option.system，不设 option.contextInjection
+  await core.sendMessage('你好', { isNewConversation: true }, 'gemini-sink-on', event, { enableSmart: false, disableTools: true })
+  const disableToolsReq = requests.at(-1)
+  assert.equal(disableToolsReq.options.contextInjection, undefined)
+  assert.ok(disableToolsReq.options.system.includes(expectedFullInjection), 'disableTools 旁路时注入应保留在 option.system')
+
+  await core.sendMessage('你好', { isNewConversation: true }, 'gemini-sink-search', event, { enableSmart: false })
+  const searchBypassReq = requests.at(-1)
+  assert.equal(searchBypassReq.options.contextInjection, undefined)
+  assert.ok(searchBypassReq.options.system.includes(expectedFullInjection), 'search 旁路时注入应保留在 option.system')
+
+  await core.sendMessage('你好', { isNewConversation: true }, 'gemini-sink-code', event, { enableSmart: false })
+  const codeBypassReq = requests.at(-1)
+  assert.equal(codeBypassReq.options.contextInjection, undefined)
+  assert.ok(codeBypassReq.options.system.includes(expectedFullInjection), 'codeExecution 旁路时注入应保留在 option.system')
+
+  await core.sendMessage('你好', { isNewConversation: true }, 'gemini', event, { enableSmart: false })
+  const offReq = requests.at(-1)
+  assert.equal(offReq.options.contextInjection, undefined)
+  assert.ok(offReq.options.system.includes(expectedFullInjection), '关闭协议时注入应保留在 option.system')
+
+  // 3) 非 Gemini 提供商不受影响
+  for (const provider of ['api', 'responses', 'claude']) {
+    await core.sendMessage('你好', { isNewConversation: true }, provider, event, { enableSmart: false })
+    const otherReq = requests.at(-1)
+    assert.equal(Object.hasOwn(otherReq.options, 'contextInjection'), false)
+    assert.ok(systemOf(otherReq).includes(expectedFullInjection), `${provider} 应照常把上下文注入追加到系统提示`)
+  }
+})
+
+test('Core Gemini 主备回退（开↔关回复通道协议混用）不通过 prepared.system 串用或丢失上下文注入，且一轮只拉取一次', async t => {
+  const cfg = Config.getConfig()
+  const originalGemini = structuredClone(cfg.modelProviders.gemini)
+  const prevFallback = cfg.fallbackProviderId
+  const prevEnableHooks = cfg.enableHooks
+  const prevHookServers = cfg.hookServers
+  const prevFetch = globalThis.fetch
+
+  let fetchCount = 0
+  const hookUrl = 'http://hook.local/fallback'
+  globalThis.fetch = async url => {
+    if (String(url) === hookUrl) {
+      fetchCount++
+      return new Response('【主备测试注入】动态记忆片段', { status: 200 })
+    }
+    throw new Error(`未预期的 fetch: ${url}`)
+  }
+  cfg.enableHooks = true
+  cfg.hookServers = JSON.stringify([{ enabled: true, url: hookUrl, when: 'turn' }])
+  cfg.modelProviders.gemini.push(
+    {
+      ...providerDefaults.gemini,
+      id: 'gemini-fb-on',
+      name: 'gemini-fb-on',
+      geminiKey: 'key-on',
+      geminiModel: 'model-on',
+      geminiPrompt: '主静态设定',
+      geminiEnableGoogleSearch: false,
+      geminiEnableCodeExecution: false,
+      geminiReplyChannel: true
+    },
+    {
+      ...providerDefaults.gemini,
+      id: 'gemini-fb-off',
+      name: 'gemini-fb-off',
+      geminiKey: 'key-off',
+      geminiModel: 'model-off',
+      geminiPrompt: '主静态设定',
+      geminiEnableGoogleSearch: false,
+      geminiEnableCodeExecution: false,
+      geminiReplyChannel: false
+    }
+  )
+
+  t.after(() => {
+    scriptedReply = undefined
+    cfg.modelProviders.gemini = originalGemini
+    cfg.fallbackProviderId = prevFallback
+    cfg.enableHooks = prevEnableHooks
+    cfg.hookServers = prevHookServers
+    globalThis.fetch = prevFetch
+  })
+
+  // 方向 1：主开协议 -> 失败回退 -> 备关协议（备不得漏掉上下文注入）
+  fetchCount = 0
+  cfg.fallbackProviderId = 'gemini-fb-off'
+  const beforeOnToOff = requests.length
+  scriptedReply = client => {
+    if (client.model === 'model-on') throw new Error('主线路暂时不可用')
+    return { text: '备用关闭协议完成', id: 'fb-off-id' }
+  }
+  const resOnToOff = await core.sendMessage('测试开转关', {}, 'gemini-fb-on', event, { enableSmart: false, allowFallback: true })
+  assert.equal(resOnToOff.actualProviderId, 'gemini-fb-off')
+  assert.equal(fetchCount, 1, '开→关主备回退一轮只应拉取一次上下文注入')
+  const onToOffAttempts = requests.slice(beforeOnToOff)
+  const primaryOn = onToOffAttempts[0]
+  const backupOff = onToOffAttempts.at(-1)
+  assert.equal(primaryOn.options.contextInjection, '【主备测试注入】动态记忆片段')
+  assert.ok(!primaryOn.options.system.includes('【主备测试注入】'), '主开协议时注入不得进 option.system')
+  assert.equal(backupOff.options.contextInjection, undefined)
+  assert.ok(backupOff.options.system.includes('【主备测试注入】动态记忆片段'), '备关协议回退时不得因 prepared.system 漏掉上下文注入')
+
+  // 方向 2：主关协议 -> 失败回退 -> 备开协议（备不得把注入串进 option.system）
+  fetchCount = 0
+  cfg.fallbackProviderId = 'gemini-fb-on'
+  const beforeOffToOn = requests.length
+  scriptedReply = client => {
+    if (client.model === 'model-off') throw new Error('主线路暂时不可用')
+    return { text: '备用开启协议完成', id: 'fb-on-id' }
+  }
+  const resOffToOn = await core.sendMessage('测试关转开', {}, 'gemini-fb-off', event, { enableSmart: false, allowFallback: true })
+  assert.equal(resOffToOn.actualProviderId, 'gemini-fb-on')
+  assert.equal(fetchCount, 1, '关→开主备回退一轮只应拉取一次上下文注入')
+  const offToOnAttempts = requests.slice(beforeOffToOn)
+  const primaryOff = offToOnAttempts[0]
+  const backupOn = offToOnAttempts.at(-1)
+  assert.equal(primaryOff.options.contextInjection, undefined)
+  assert.ok(primaryOff.options.system.includes('【主备测试注入】动态记忆片段'), '主关协议时注入应在 option.system')
+  assert.equal(backupOn.options.contextInjection, '【主备测试注入】动态记忆片段')
+  assert.ok(!backupOn.options.system.includes('【主备测试注入】'), '备开协议回退时不得因 prepared.system 串入上下文注入')
+})

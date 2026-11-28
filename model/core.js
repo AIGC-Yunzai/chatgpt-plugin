@@ -22,7 +22,8 @@ import { APTool } from '../utils/tools/APTool.js'
 import { mergeTrustedToolArgs } from '../utils/tools/AbstractTool.js'
 import { ClaudeAPIClient } from '../client/ClaudeAPIClient.js'
 import { getMessageById, upsertMessage } from '../utils/history.js'
-import { withContextInjection } from '../utils/contextInjection.js'
+import { getContextInjection, withContextInjection } from '../utils/contextInjection.js'
+import { shouldUseGeminiReplyChannel } from '../utils/geminiReplyChannel.js'
 import { v4 as uuid } from 'uuid'
 import fetch from 'node-fetch'
 import { CustomGoogleGeminiClient } from '../client/CustomGoogleGeminiClient.js'
@@ -497,8 +498,17 @@ class Core {
       option.sf_markdownPic = Config.sf_markdownPic
       option.auto_makeForwardMsg = Config.auto_makeForwardMsg
 
-      option.system = await withContextInjection(opt.prepared, Config, option.system, conversation)
-      option.system = appendGroupAutoReplyPrompt(resolveTurnSystem(opt.prepared, option.system, quotedFailed), opt)
+      // 缓存只保留基础静态 system（不含上下文注入与引用图失败提示），
+      // 防止主备提供商开/关回复通道协议不一致时经由 prepared.system 串用或漏掉注入内容。
+      const baseSystem = resolveTurnSystem(opt.prepared, option.system, false)
+      let turnSystem = baseSystem
+      if (shouldUseGeminiReplyChannel(option)) {
+        const contextInjection = await getContextInjection(opt.prepared, Config, conversation)
+        if (contextInjection) option.contextInjection = contextInjection
+      } else {
+        turnSystem = await withContextInjection(opt.prepared, Config, baseSystem, conversation)
+      }
+      option.system = appendGroupAutoReplyPrompt(resolveTurnSystem(opt.prepared, turnSystem, quotedFailed, { useCache: false }), opt)
       return await client.sendMessage(prompt, option)
     } else if (use === 'responses') { // OpenAI Responses API ##############################
       const completionParams = {}

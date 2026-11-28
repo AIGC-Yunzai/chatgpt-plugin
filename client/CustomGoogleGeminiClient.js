@@ -137,6 +137,7 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
    *     codeExecution: boolean,
    *     geminiReplyChannel: boolean?,
    *     geminiReplyChannelStyle: 'meow' | 'neutral'?,
+   *     contextInjection: string?,
    *     turnParts: { id: string, parts: Array<object> }?,
    * }} opt
    * @returns {Promise<{conversationId: string?, parentMessageId: string, text: string, thinking_text?: string, id: string}>}
@@ -289,7 +290,8 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
         ? projectReplyChannelContents({
           contents: rawContents,
           systemMessage,
-          style: replyChannelStyle
+          style: replyChannelStyle,
+          contextInjection: opt.contextInjection
         })
         : rawContents,
       safetySettings: [

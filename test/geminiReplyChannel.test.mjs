@@ -975,3 +975,93 @@ test('边界防泄漏与防断链：虚拟工具 context 不落库、并发解�
   )
   assert.equal(requests4[1].contents.at(-1).parts[0].functionResponse.name, 'read_memory', '次轮回调末尾不得重复追加同步节点')
 })
+
+test('回复通道协议：上下文注入下沉至末尾同步节点，跨轮不同注入下静态基线逐字节一致且工具回调前缀稳定', async () => {
+  const history = createAttemptHistory('gemini')
+  const requests = []
+  const readMemoryTool = makeTool({
+    name: 'read_memory',
+    paramName: 'uri',
+    func: async () => ({ content: '记忆正文' })
+  })
+  const client = createReplyChannelClient({
+    history,
+    tools: [readMemoryTool],
+    fetch: async (url, options) => {
+      requests.push(JSON.parse(options.body))
+      if (requests.length === 1) {
+        return makeSoliumbraResponse({ gameContent: '第一轮答复' })
+      }
+      if (requests.length === 2) {
+        return Response.json({
+          candidates: [{
+            finishReason: 'STOP',
+            content: {
+              role: 'model',
+              parts: [{ functionCall: { name: 'read_memory', args: { uri: 'user://rain' } } }]
+            }
+          }]
+        })
+      }
+      return makeSoliumbraResponse({ gameContent: '第二轮答复' })
+    }
+  })
+
+  // 第 1 轮：首轮注入写入首轮末尾同步节点，不进静态基线与 system_instruction
+  const first = await client.sendMessage('第一轮你好', {
+    system: '固定静态角色设定',
+    contextInjection: '【首轮浮现】喜欢红茶',
+    geminiReplyChannel: true,
+    geminiReplyChannelStyle: 'meow'
+  })
+  assert.equal(first.text, '第一轮答复')
+  const req1 = requests[0]
+  assert.ok(!req1.system_instruction.parts[0].text.includes('【首轮浮现】喜欢红茶'))
+  assert.ok(!JSON.stringify(req1.contents.slice(0, 3)).includes('【首轮浮现】喜欢红茶'), '静态基线不得包含上下文注入')
+  assert.equal(req1.contents[2].parts[0].functionResponse.response.content.system_prompt, '固定静态角色设定')
+  assert.equal(req1.contents.at(-1).parts[0].functionResponse.name, 'context')
+  assert.equal(req1.contents.at(-1).parts[0].functionResponse.response.content.context_injection, '【首轮浮现】喜欢红茶')
+
+  // 第 2 轮：换一份不同注入并触发真实工具回调
+  const second = await client.sendMessage('第二轮下雨了吗', {
+    parentMessageId: first.id,
+    system: '固定静态角色设定',
+    contextInjection: '【次轮浮现】今天下雨',
+    geminiReplyChannel: true,
+    geminiReplyChannelStyle: 'meow'
+  })
+  assert.equal(second.text, '第二轮答复')
+  assert.equal(requests.length, 3)
+
+  const req2Init = requests[1]
+  const req2Callback = requests[2]
+  assert.equal(
+    JSON.stringify(req2Init.contents.slice(0, 3)),
+    JSON.stringify(req1.contents.slice(0, 3)),
+    '两轮不同上下文注入下，静态基线必须保持逐字节一致'
+  )
+  assert.equal(
+    req2Init.contents[4].parts[0].functionResponse.response.content.context_injection,
+    undefined,
+    '历史首轮同步节点不得携带当轮上下文注入'
+  )
+  assert.equal(req2Init.contents.at(-1).parts[0].functionResponse.name, 'context')
+  assert.equal(req2Init.contents.at(-1).parts[0].functionResponse.response.content.context_injection, '【次轮浮现】今天下雨')
+  assert.equal(
+    JSON.stringify(req2Callback.contents.slice(0, req2Init.contents.length)),
+    JSON.stringify(req2Init.contents),
+    '次轮工具回调应保持包含上下文注入的完整前缀逐字节一致'
+  )
+  assert.equal(req2Callback.contents.at(-1).parts[0].functionResponse.name, 'read_memory')
+
+  // 第 3 轮：空白注入时不额外写入 context_injection 字段
+  const third = await client.sendMessage('第三轮空白注入', {
+    parentMessageId: second.id,
+    system: '固定静态角色设定',
+    contextInjection: '   ',
+    geminiReplyChannel: true,
+    geminiReplyChannelStyle: 'meow'
+  })
+  assert.equal(third.text, '第二轮答复')
+  assert.equal(Object.hasOwn(requests[3].contents.at(-1).parts[0].functionResponse.response.content, 'context_injection'), false)
+})

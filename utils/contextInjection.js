@@ -31,6 +31,24 @@ const DEFAULT_TIMEOUT_MS = 3000
 const DEFAULT_MAX_CHARS = 10000
 
 /**
+ * 拉取并记忆本轮整份上下文注入文本（一轮只拉取一次，供主备复用）
+ *
+ * @param {object} prepared sendMessage 级共享的准备态（主备复用同一个对象）
+ * @param {{enableHooks?: boolean, hookServers?: string, mcpServers?: string}} config
+ * @param {{isNewConversation?: boolean}} [conversation] 调用方按「Redis 中无该会话」
+ *   先例标记的会话首轮标志（apps/chat.js 设置）；未提供时 session 条目视为非首轮
+ * @returns {Promise<string | null>} 拼接后的注入文本；开关关闭或全部条目无内容时返回 null
+ */
+export async function getContextInjection(prepared, config, conversation = {}) {
+  if (!config?.enableHooks) return null
+  // 失败（null）同样记忆：本轮不再重试，避免主备/重建路径放大故障
+  if (!('contextInjection' in prepared)) {
+    prepared.contextInjection = await collectInjection(config, conversation)
+  }
+  return prepared.contextInjection || null
+}
+
+/**
  * 把上下文注入文本追加到本轮 system 上
  *
  * @param {object} prepared sendMessage 级共享的准备态（主备复用同一个对象）
@@ -41,12 +59,7 @@ const DEFAULT_MAX_CHARS = 10000
  * @returns {Promise<string>} 追加后的 system；开关关闭或全部条目无内容时原样返回
  */
 export async function withContextInjection(prepared, config, system, conversation = {}) {
-  if (!config?.enableHooks) return system
-  // 失败（null）同样记忆：本轮不再重试，避免主备/重建路径放大故障
-  if (!('contextInjection' in prepared)) {
-    prepared.contextInjection = await collectInjection(config, conversation)
-  }
-  const injection = prepared.contextInjection
+  const injection = await getContextInjection(prepared, config, conversation)
   if (!injection) return system
   return system ? `${system}\n\n${injection}` : injection
 }
