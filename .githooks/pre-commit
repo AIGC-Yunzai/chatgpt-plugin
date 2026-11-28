@@ -7,4 +7,5 @@
 # 安装（一次）：git config core.hooksPath .githooks
 
 command -v node >/dev/null 2>&1 || exit 0
-exec npm run --silent check:fast
+# 直接调用 node 执行 check:fast 的三项预检，避免 Windows Git Bash 跨盘符调用 npm 找不到 npm-cli.js
+node test/checkSyntax.mjs && node test/pathLeak.check.mjs && node test/lint.check.mjs

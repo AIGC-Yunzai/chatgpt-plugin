@@ -84,7 +84,7 @@ function checkPathRefs(relative, line, index) {
     if (!token) continue
     const target = path.resolve(ROOT, token)
     if (!refExistsExactCase(target) && !adrNumberRefExists(token)) {
-      violations.push(`${relative}:${index + 1} 仓库内路径引用不存在: ${token}`)
+      violations.push(`${relative}:${index + 1} 仓库内路径引用不存在: ${token}（范围引用请写目录路径或完整文件名，历史旧名加 lint-ignore）`)
     }
   }
 }
