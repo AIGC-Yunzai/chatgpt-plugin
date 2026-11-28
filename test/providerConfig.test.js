@@ -139,3 +139,154 @@ test('角色动图引用的提供商未解除前不能删除', t => {
   `)
   assert.equal(state.avatarReply.provider, state.modelProviders.claude[0].id)
 })
+
+test('Gemini 提供商默认补齐回复通道协议字段，非法风格回退为 meow，多条目互不串扰且不改写 thinkingLevel', t => {
+  const modelProviders = {
+    api: [],
+    responses: [],
+    claude: [],
+    gemini: [
+      { id: 'gemini-legacy', name: '旧条目', geminiKey: 'k1', geminiModel: 'gemini-2.5-pro', geminiThinkingLevel: 'high' },
+      { id: 'gemini-bad-style', name: '非法风格', geminiKey: 'k2', geminiModel: 'gemini-2.5-flash', geminiReplyChannel: true, geminiReplyChannelStyle: 'invalid-style', geminiThinkingLevel: 'medium' }
+    ]
+  }
+  const f = fixture(t, { providerConfigVersion: 1, modelProviders, defaultProviderId: 'gemini-legacy' })
+  const loaded = f.run()
+  const legacy = loaded.modelProviders.gemini.find(row => row.id === 'gemini-legacy')
+  const badStyle = loaded.modelProviders.gemini.find(row => row.id === 'gemini-bad-style')
+
+  assert.equal(legacy.geminiReplyChannel, false)
+  assert.equal(legacy.geminiReplyChannelStyle, 'meow')
+  assert.equal(legacy.geminiThinkingLevel, 'high')
+
+  assert.equal(badStyle.geminiReplyChannel, true)
+  assert.equal(badStyle.geminiReplyChannelStyle, 'meow')
+  assert.equal(badStyle.geminiThinkingLevel, 'medium')
+
+  const updated = f.run(`
+    const candidate = structuredClone(Config.getConfig())
+    const first = candidate.modelProviders.gemini.find(row => row.id === 'gemini-legacy')
+    const second = candidate.modelProviders.gemini.find(row => row.id === 'gemini-bad-style')
+    first.geminiReplyChannel = true
+    first.geminiReplyChannelStyle = 'neutral'
+    second.geminiReplyChannel = false
+    second.geminiReplyChannelStyle = 'unknown'
+    Config.commit(candidate)
+  `)
+  const firstAfter = updated.modelProviders.gemini.find(row => row.id === 'gemini-legacy')
+  const secondAfter = updated.modelProviders.gemini.find(row => row.id === 'gemini-bad-style')
+  assert.equal(firstAfter.geminiReplyChannel, true)
+  assert.equal(firstAfter.geminiReplyChannelStyle, 'neutral')
+  assert.equal(firstAfter.geminiThinkingLevel, 'high')
+  assert.equal(secondAfter.geminiReplyChannel, false)
+  assert.equal(secondAfter.geminiReplyChannelStyle, 'meow')
+  assert.equal(secondAfter.geminiThinkingLevel, 'medium')
+  // 重载幂等
+  assert.deepEqual(f.run(), updated)
+})
+
+const moduleUrl = relativePath => new URL(relativePath, import.meta.url).href
+
+function runGuoba(t, input) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'provider-guoba-'))
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
+  const dir = path.join(cwd, 'plugins/chatgpt-plugin/config')
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, 'config.json')
+  fs.writeFileSync(file, JSON.stringify(input))
+
+  const run = (code = '') => {
+    const script = `
+      import { mock } from 'node:test'
+      globalThis.logger = { info() {}, warn() {}, error() {} }
+      globalThis.redis = { get: async () => null }
+      mock.module(${JSON.stringify(moduleUrl('../utils/tts.js'))}, {
+        namedExports: { speakers: [], vits_emotion_map: [] }
+      })
+      mock.module(${JSON.stringify(moduleUrl('../utils/tts/microsoft-azure.js'))}, {
+        namedExports: { supportConfigurations: [] }
+      })
+      const { supportGuoba } = await import(${JSON.stringify(moduleUrl('../guoba.support.js'))})
+      const guoba = supportGuoba().configInfo
+      const Result = {
+        ok: (result, message) => ({ ok: true, message }),
+        error: message => ({ ok: false, message })
+      }
+      const returned = await (async () => {
+        ${code}
+      })()
+      const geminiForm = guoba.schemas.find(s => s.field === 'modelProviders.gemini')
+      const topFields = guoba.schemas.map(s => s.field).filter(Boolean)
+      process.stdout.write(JSON.stringify({
+        returned,
+        topFields,
+        geminiSchemas: geminiForm?.componentProps?.schemas || [],
+        displayed: await guoba.getConfigData()
+      }))
+      process.exit(0)
+    `
+    return JSON.parse(execFileSync(process.execPath, ['--experimental-test-module-mocks', '--input-type=module', '-e', script], {
+      cwd, encoding: 'utf8', timeout: 20000
+    }))
+  }
+  return { file, run }
+}
+
+test('锅巴 Gemini 子表单暴露回复通道协议开关与风格，不加全局开关，保存与重载幂等', t => {
+  const initial = {
+    providerConfigVersion: 1,
+    modelProviders: {
+      api: [],
+      responses: [],
+      claude: [],
+      gemini: [
+        { id: 'g-roleplay', name: '角色对话', geminiKey: 'k1', geminiModel: 'gemini-2.5-pro', geminiThinkingLevel: 'high' },
+        { id: 'g-vision', name: '普通识图', geminiKey: 'k2', geminiModel: 'gemini-2.5-flash', geminiThinkingLevel: '' }
+      ]
+    },
+    defaultProviderId: 'g-roleplay',
+    imageProviderId: 'g-vision',
+    videoProviderId: 'g-vision',
+    geminiSearchProviderId: 'g-vision',
+    translateSource: 'g-vision'
+  }
+  const g = runGuoba(t, initial)
+  const before = g.run()
+
+  assert.equal(before.topFields.includes('geminiReplyChannel'), false)
+  assert.equal(before.topFields.includes('geminiReplyChannelStyle'), false)
+
+  const channelField = before.geminiSchemas.find(s => s.field === 'geminiReplyChannel')
+  const styleField = before.geminiSchemas.find(s => s.field === 'geminiReplyChannelStyle')
+  assert.ok(channelField, 'Gemini 子表单应暴露 geminiReplyChannel')
+  assert.equal(channelField.component, 'Switch')
+  assert.equal(channelField.defaultValue, false)
+  assert.match(channelField.bottomHelpMessage || '', /思考程度.*low/)
+
+  assert.ok(styleField, 'Gemini 子表单应暴露 geminiReplyChannelStyle')
+  assert.equal(styleField.component, 'Select')
+  assert.equal(styleField.defaultValue, 'meow')
+  assert.deepEqual(
+    (styleField.componentProps?.options || []).map(o => o.value),
+    ['meow', 'neutral']
+  )
+
+  const saved = g.run(`
+    const current = await guoba.getConfigData()
+    const nextGemini = structuredClone(current.modelProviders.gemini)
+    nextGemini[0].geminiReplyChannel = true
+    nextGemini[0].geminiReplyChannelStyle = 'neutral'
+    nextGemini[1].geminiReplyChannel = false
+    nextGemini[1].geminiReplyChannelStyle = 'meow'
+    return await guoba.setConfigData({ 'modelProviders.gemini': nextGemini }, { Result })
+  `)
+  assert.equal(saved.returned.ok, true)
+  assert.equal(saved.displayed.modelProviders.gemini[0].geminiReplyChannel, true)
+  assert.equal(saved.displayed.modelProviders.gemini[0].geminiReplyChannelStyle, 'neutral')
+  assert.equal(saved.displayed.modelProviders.gemini[0].geminiThinkingLevel, 'high')
+  assert.equal(saved.displayed.modelProviders.gemini[1].geminiReplyChannel, false)
+  assert.equal(saved.displayed.modelProviders.gemini[1].geminiReplyChannelStyle, 'meow')
+
+  const reloaded = g.run()
+  assert.deepEqual(reloaded.displayed.modelProviders.gemini, saved.displayed.modelProviders.gemini)
+})

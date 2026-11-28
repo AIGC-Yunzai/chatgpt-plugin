@@ -840,6 +840,26 @@ export function supportGuoba() {
                 bottomHelpMessage: '模型单次回复的Token上限，默认65536。注意 Gemini 的思考(thinking) token 也算在这个额度里，调得太小会让长输出被截断',
                 component: 'InputNumber'
               },
+              {
+                field: 'geminiReplyChannel',
+                defaultValue: providerDefaults.gemini.geminiReplyChannel,
+                label: '回复通道协议',
+                bottomHelpMessage: '开启后将该条目的对话上下文实时投影为工具调用流并通过终结回复工具输出正文（落库保持纯对话）；开启后推荐将上方思考程度设为 low',
+                component: 'Switch'
+              },
+              {
+                field: 'geminiReplyChannelStyle',
+                defaultValue: providerDefaults.gemini.geminiReplyChannelStyle,
+                label: '回复通道风格',
+                bottomHelpMessage: '仅在开启回复通道协议时生效；猫神原味（meow）附带原味过场与外置思考引导，中性通道（neutral）为纯中性传输壳',
+                component: 'Select',
+                componentProps: {
+                  options: [
+                    { label: '猫神原味（meow）', value: 'meow' },
+                    { label: '中性通道（neutral）', value: 'neutral' }
+                  ]
+                }
+              },
             ]
           }
         },

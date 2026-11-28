@@ -440,7 +440,9 @@ class Core {
         search: !opt.disableTools && Config.geminiEnableGoogleSearch, // Gemini 原生搜索，开启后无法使用智能模式，默认关闭
         codeExecution: !opt.disableTools && Config.geminiEnableCodeExecution, // Gemini 原生代码执行，开启后无法使用智能模式，默认关闭
         paimon_globalInnerOs: Config.paimon_globalInnerOs,
-        thinkingLevel: Config.geminiThinkingLevel || ''
+        thinkingLevel: Config.geminiThinkingLevel || '',
+        geminiReplyChannel: Boolean(Config.geminiReplyChannel),
+        geminiReplyChannelStyle: Config.geminiReplyChannelStyle === 'neutral' ? 'neutral' : 'meow'
       }
 
       // 记录点: opt.medias —— 引用图统一走 quotedImage

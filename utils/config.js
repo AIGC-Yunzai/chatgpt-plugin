@@ -347,6 +347,8 @@ const defaultConfig = {
   chatgptBlockCount: 50,
   reasoningEffort: "",
   geminiThinkingLevel: "",
+  geminiReplyChannel: false,
+  geminiReplyChannelStyle: "meow",
   TTSAudio_Tool: false,
   enableManualSendTTSAudio: false,
   replyConfirmType: 111,

@@ -446,3 +446,39 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
     }
   })
 }
+
+test('Core 进入 Gemini 路径按命中条目透传回复通道协议配置且不改写 thinkingLevel，非 Gemini 不受影响', async () => {
+  const cfg = Config.getConfig()
+  const originalGemini = structuredClone(cfg.modelProviders.gemini)
+  cfg.modelProviders.gemini.push({
+    ...providerDefaults.gemini,
+    id: 'gemini-channel',
+    name: 'gemini-channel',
+    geminiKey: 'test-key',
+    geminiModel: 'gemini-2.5-pro',
+    geminiThinkingLevel: 'high',
+    geminiReplyChannel: true,
+    geminiReplyChannelStyle: 'neutral'
+  })
+  try {
+    await core.sendMessage('你好', {}, 'gemini-channel', event, { enableSmart: false })
+    const onReq = requests.at(-1)
+    assert.equal(onReq.options.geminiReplyChannel, true)
+    assert.equal(onReq.options.geminiReplyChannelStyle, 'neutral')
+    assert.equal(onReq.options.thinkingLevel, 'high')
+
+    await core.sendMessage('你好', {}, 'gemini', event, { enableSmart: false })
+    const offReq = requests.at(-1)
+    assert.equal(offReq.options.geminiReplyChannel, false)
+    assert.equal(offReq.options.geminiReplyChannelStyle, 'meow')
+
+    for (const provider of ['api', 'responses', 'claude']) {
+      await core.sendMessage('你好', {}, provider, event, { enableSmart: false })
+      const otherReq = requests.at(-1)
+      assert.equal(Object.hasOwn(otherReq.options, 'geminiReplyChannel'), false, `${provider} 不应接收 geminiReplyChannel`)
+      assert.equal(Object.hasOwn(otherReq.options, 'geminiReplyChannelStyle'), false, `${provider} 不应接收 geminiReplyChannelStyle`)
+    }
+  } finally {
+    cfg.modelProviders.gemini = originalGemini
+  }
+})

@@ -125,6 +125,8 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
    *     toolMode: 'AUTO' | 'ANY' | 'NONE'
    *     search: boolean,
    *     codeExecution: boolean,
+   *     geminiReplyChannel: boolean?,
+   *     geminiReplyChannelStyle: 'meow' | 'neutral'?,
    *     turnParts: { id: string, parts: Array<object> }?,
    * }} opt
    * @returns {Promise<{conversationId: string?, parentMessageId: string, text: string, thinking_text?: string, id: string}>}
