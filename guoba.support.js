@@ -844,7 +844,7 @@ export function supportGuoba() {
                 field: 'geminiReplyChannel',
                 defaultValue: providerDefaults.gemini.geminiReplyChannel,
                 label: '回复通道协议',
-                bottomHelpMessage: '开启后将该条目的对话上下文实时投影为工具调用流并通过终结回复工具输出正文（落库保持纯对话）；开启后推荐将上方思考程度设为 low',
+                bottomHelpMessage: '开启后将该条目的对话上下文实时投影为工具调用流并通过终结回复工具输出正文（落库保持纯对话）；禁用工具或开启原生搜索/代码执行时自动旁路；开启后推荐将上方思考程度设为 low',
                 component: 'Switch'
               },
               {

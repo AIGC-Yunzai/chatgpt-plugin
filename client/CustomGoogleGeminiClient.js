@@ -18,6 +18,7 @@ import { syncInnerOs } from '../utils/innerOs.js';
 import { fetchWithConnectionRetry } from '../utils/network-retry.js'
 import { redactArgsForLog } from '../utils/toolArgRedaction.js'
 import { buildGeminiInlineParts, pickMediaList } from '../utils/visionPayload.js'
+import { normalizeGeminiReplyChannelStyle } from '../utils/providerProfiles.js'
 
 const BASEURL = 'https://generativelanguage.googleapis.com'
 
@@ -144,7 +145,7 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
     const Config = this.config
     const failResponse = async (message, terminalAction) => terminalAction()
     const useReplyChannel = shouldUseGeminiReplyChannel(opt)
-    const replyChannelStyle = opt.geminiReplyChannelStyle === 'neutral' ? 'neutral' : 'meow'
+    const replyChannelStyle = normalizeGeminiReplyChannelStyle(opt.geminiReplyChannelStyle)
 
     if (!opt.toolChain) {
       opt.toolChain = {

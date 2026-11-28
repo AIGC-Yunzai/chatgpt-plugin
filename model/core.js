@@ -1,5 +1,5 @@
 import { resolveProvider, providerConfig, providerConversationKey } from '../utils/providers.js'
-import { PROMPT_FIELDS, KEY_FIELDS, providerLabel, connectionVersion } from '../utils/providerProfiles.js'
+import { PROMPT_FIELDS, KEY_FIELDS, providerLabel, connectionVersion, normalizeGeminiReplyChannelStyle } from '../utils/providerProfiles.js'
 import { createAttemptHistory, runProviderFallback } from '../utils/providerFallback.js'
 import {
   Config
@@ -441,8 +441,8 @@ class Core {
         codeExecution: !opt.disableTools && Config.geminiEnableCodeExecution, // Gemini 原生代码执行，开启后无法使用智能模式，默认关闭
         paimon_globalInnerOs: Config.paimon_globalInnerOs,
         thinkingLevel: Config.geminiThinkingLevel || '',
-        geminiReplyChannel: !opt.disableTools && Boolean(Config.geminiReplyChannel),
-        geminiReplyChannelStyle: Config.geminiReplyChannelStyle === 'neutral' ? 'neutral' : 'meow'
+        geminiReplyChannel: !opt.disableTools && Config.geminiReplyChannel === true,
+        geminiReplyChannelStyle: normalizeGeminiReplyChannelStyle(Config.geminiReplyChannelStyle)
       }
 
       // 记录点: opt.medias —— 引用图统一走 quotedImage

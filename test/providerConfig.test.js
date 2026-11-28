@@ -6,13 +6,19 @@ import os from 'node:os'
 import path from 'node:path'
 
 const url = new URL('../utils/config.js', import.meta.url).href
-function fixture(t, input) {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'provider-config-'))
+
+function createConfigSandbox(t, input, prefix = 'provider-config-') {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
   const dir = path.join(cwd, 'plugins/chatgpt-plugin/config')
   fs.mkdirSync(dir, { recursive: true })
   const file = path.join(dir, 'config.json')
   fs.writeFileSync(file, JSON.stringify(input))
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
+  return { cwd, dir, file }
+}
+
+function fixture(t, input) {
+  const { cwd, dir, file } = createConfigSandbox(t, input, 'provider-config-')
   return { file, dir, run: (action = '') => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', `
     import assert from 'node:assert/strict'
     import fs from 'node:fs'
@@ -147,13 +153,15 @@ test('Gemini 提供商默认补齐回复通道协议字段，非法风格回退�
     claude: [],
     gemini: [
       { id: 'gemini-legacy', name: '旧条目', geminiKey: 'k1', geminiModel: 'gemini-2.5-pro', geminiThinkingLevel: 'high' },
-      { id: 'gemini-bad-style', name: '非法风格', geminiKey: 'k2', geminiModel: 'gemini-2.5-flash', geminiReplyChannel: true, geminiReplyChannelStyle: 'invalid-style', geminiThinkingLevel: 'medium' }
+      { id: 'gemini-bad-style', name: '非法风格', geminiKey: 'k2', geminiModel: 'gemini-2.5-flash', geminiReplyChannel: true, geminiReplyChannelStyle: 'invalid-style', geminiThinkingLevel: 'medium' },
+      { id: 'gemini-str-false', name: '字符串布尔', geminiKey: 'k3', geminiModel: 'gemini-2.5-flash', geminiReplyChannel: 'false' }
     ]
   }
   const f = fixture(t, { providerConfigVersion: 1, modelProviders, defaultProviderId: 'gemini-legacy' })
   const loaded = f.run()
   const legacy = loaded.modelProviders.gemini.find(row => row.id === 'gemini-legacy')
   const badStyle = loaded.modelProviders.gemini.find(row => row.id === 'gemini-bad-style')
+  const strFalse = loaded.modelProviders.gemini.find(row => row.id === 'gemini-str-false')
 
   assert.equal(legacy.geminiReplyChannel, false)
   assert.equal(legacy.geminiReplyChannelStyle, 'meow')
@@ -162,6 +170,9 @@ test('Gemini 提供商默认补齐回复通道协议字段，非法风格回退�
   assert.equal(badStyle.geminiReplyChannel, true)
   assert.equal(badStyle.geminiReplyChannelStyle, 'meow')
   assert.equal(badStyle.geminiThinkingLevel, 'medium')
+
+  assert.equal(strFalse.geminiReplyChannel, false)
+  assert.equal(strFalse.geminiReplyChannelStyle, 'meow')
 
   const updated = f.run(`
     const candidate = structuredClone(Config.getConfig())
@@ -188,12 +199,7 @@ test('Gemini 提供商默认补齐回复通道协议字段，非法风格回退�
 const moduleUrl = relativePath => new URL(relativePath, import.meta.url).href
 
 function runGuoba(t, input) {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'provider-guoba-'))
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
-  const dir = path.join(cwd, 'plugins/chatgpt-plugin/config')
-  fs.mkdirSync(dir, { recursive: true })
-  const file = path.join(dir, 'config.json')
-  fs.writeFileSync(file, JSON.stringify(input))
+  const { cwd, file } = createConfigSandbox(t, input, 'provider-guoba-')
 
   const run = (code = '') => {
     const script = `
@@ -262,6 +268,7 @@ test('锅巴 Gemini 子表单暴露回复通道协议开关与风格，不加全
   assert.equal(channelField.component, 'Switch')
   assert.equal(channelField.defaultValue, false)
   assert.match(channelField.bottomHelpMessage || '', /思考程度.*low/)
+  assert.match(channelField.bottomHelpMessage || '', /原生搜索.*代码执行.*旁路/)
 
   assert.ok(styleField, 'Gemini 子表单应暴露 geminiReplyChannelStyle')
   assert.equal(styleField.component, 'Select')

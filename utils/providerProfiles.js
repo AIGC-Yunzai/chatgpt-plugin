@@ -9,6 +9,9 @@ export const PROVIDER_FIELDS = {
   gemini: ['geminiKey', 'geminiBaseUrl', 'geminiModel', 'geminiPrompt', 'gemini_temperature', 'geminiThinkingLevel', 'geminiMaxOutputTokens', 'geminiEnableGoogleSearch', 'geminiEnableCodeExecution', 'geminiReplyChannel', 'geminiReplyChannelStyle']
 }
 const GEMINI_REPLY_CHANNEL_STYLES = new Set(['meow', 'neutral'])
+export function normalizeGeminiReplyChannelStyle(value) {
+  return GEMINI_REPLY_CHANNEL_STYLES.has(value) ? value : 'meow'
+}
 export const MODEL_FIELDS = { api: 'model', responses: 'responsesModel', claude: 'claudeApiModel', gemini: 'geminiModel' }
 export const KEY_FIELDS = { api: 'apiKey', responses: 'responsesApiKey', claude: 'claudeApiKey', gemini: 'geminiKey' }
 export const URL_FIELDS = { api: 'openAiBaseUrl', responses: 'responsesApiBaseUrl', claude: 'claudeApiBaseUrl', gemini: 'geminiBaseUrl' }
@@ -62,8 +65,8 @@ export function normalizeProviders(config, defaults) {
       if (Array.isArray(row[model])) row[model] = row[model][0] || ''
       row[URL_FIELDS[type]] = String(row[URL_FIELDS[type]] ?? '').trim().replace(/\/+$/, '')
       if (type === 'gemini') {
-        row.geminiReplyChannel = Boolean(row.geminiReplyChannel)
-        row.geminiReplyChannelStyle = GEMINI_REPLY_CHANNEL_STYLES.has(row.geminiReplyChannelStyle) ? row.geminiReplyChannelStyle : 'meow'
+        row.geminiReplyChannel = row.geminiReplyChannel === true
+        row.geminiReplyChannelStyle = normalizeGeminiReplyChannelStyle(row.geminiReplyChannelStyle)
       }
       return row
     })

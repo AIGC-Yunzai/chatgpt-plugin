@@ -475,6 +475,11 @@ test('Core 进入 Gemini 路径按命中条目透传回复通道协议配置且�
     assert.equal(onReq.options.geminiReplyChannelStyle, 'neutral')
     assert.equal(onReq.options.thinkingLevel, 'high')
 
+    await core.sendMessage('你好', {}, 'gemini-channel', event, { enableSmart: false, disableTools: true })
+    const bypassedReq = requests.at(-1)
+    assert.equal(bypassedReq.options.geminiReplyChannel, false)
+    assert.equal(bypassedReq.options.thinkingLevel, 'high')
+
     await core.sendMessage('你好', {}, 'gemini', event, { enableSmart: false })
     const offReq = requests.at(-1)
     assert.equal(offReq.options.geminiReplyChannel, false)
