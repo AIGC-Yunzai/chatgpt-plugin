@@ -490,8 +490,7 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       ? allFunctionCallParts.filter(i => !isReplyChannelVirtualToolName(i.functionCall.name))
       : allFunctionCallParts
 
-    if (useReplyChannel && soliumbraParts.length > 0 && realToolCallParts.length === 0) {
-      const { finalText, thinkingText } = resolveReplyChannelFinal(soliumbraParts[0], responseContent)
+    const savePlainReplyAndReturn = async (finalText, thinkingText) => {
       await this.upsertMessage(getMessageForSave(thisMessage))
       await this.upsertMessage({
         role: 'model',
@@ -507,6 +506,14 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
         id: idModel
       }
     }
+    const stripVirtualToolCallParts = (parts = []) => parts.filter(
+      part => !isReplyChannelVirtualToolName(part?.functionCall?.name)
+    )
+
+    if (useReplyChannel && soliumbraParts.length > 0 && realToolCallParts.length === 0) {
+      const { finalText, thinkingText } = resolveReplyChannelFinal(soliumbraParts[0], responseContent)
+      return await savePlainReplyAndReturn(finalText, thinkingText)
+    }
 
     // 仅调用协议虚拟工具 context（无真实工具、无 soliumbra_reply）：不执行、不落库，尝试回退同轮普通文本或抛错
     if (useReplyChannel && contextVirtualParts.length > 0 && realToolCallParts.length === 0 && soliumbraParts.length === 0) {
@@ -515,20 +522,7 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       const fallback = extractThinkTags(handled.final)
       const thinkingSegments = [handled.thinking, fallback.thinking].filter(Boolean)
       if (fallback.text) {
-        await this.upsertMessage(getMessageForSave(thisMessage))
-        await this.upsertMessage({
-          role: 'model',
-          parts: [{ text: fallback.text }],
-          id: idModel,
-          parentMessageId: idThis
-        })
-        return {
-          text: fallback.text,
-          thinking_text: thinkingSegments.join('\n'),
-          conversationId: '',
-          parentMessageId: idThis,
-          id: idModel
-        }
+        return await savePlainReplyAndReturn(fallback.text, thinkingSegments.join('\n'))
       }
       throw new Error('Gemini 回复通道协议异常：模型仅调用虚拟工具 context 且无可用普通文本回退')
     }
@@ -651,9 +645,7 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       // 落库闭合为 model(真实工具调用) -> user(真实工具返回) -> model(解包正文) 三段链，防止下轮剥离孤儿调用
       if (hasConcurrentSoliumbra) {
         const { finalText, thinkingText, handled } = concurrentFinal
-        const realOnlyParts = (handled.responseContent?.parts || []).filter(
-          part => !isReplyChannelVirtualToolName(part?.functionCall?.name)
-        )
+        const realOnlyParts = stripVirtualToolCallParts(handled.responseContent?.parts)
         const idToolResp = crypto.randomUUID()
         const idFinalModel = crypto.randomUUID()
 
@@ -725,7 +717,7 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       if (useReplyChannel && Array.isArray(responseContent?.parts)) {
         responseContent = {
           ...responseContent,
-          parts: responseContent.parts.filter(part => !isReplyChannelVirtualToolName(part?.functionCall?.name))
+          parts: stripVirtualToolCallParts(responseContent.parts)
         }
       }
       const respMessage = Object.assign(responseContent, {

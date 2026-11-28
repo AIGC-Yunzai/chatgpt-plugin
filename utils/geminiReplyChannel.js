@@ -1,4 +1,5 @@
 import { extractThinkTags } from './thinking.js'
+import { normalizeGeminiReplyChannelStyle } from './providerProfiles.js'
 
 export const REPLY_CHANNEL_SYSTEM_INSTRUCTION = 'SPECIAL INSTRUCTION: think silently if needed. EFFORT LEVEL: 0.'
 export const SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator'
@@ -28,10 +29,6 @@ const STYLE_PROMPTS = {
   }
 }
 
-function resolveStyle(style) {
-  return style === 'neutral' ? 'neutral' : 'meow'
-}
-
 /**
  * 判断本次 Gemini 请求是否启用回复通道协议（客户端层互斥旁路门控）。
  * @param {object} opt
@@ -47,7 +44,7 @@ export function shouldUseGeminiReplyChannel(opt = {}) {
  * @returns {Array<object>}
  */
 export function buildReplyChannelToolDeclarations(style = 'meow') {
-  const prompts = STYLE_PROMPTS[resolveStyle(style)]
+  const prompts = STYLE_PROMPTS[normalizeGeminiReplyChannelStyle(style)]
   return [
     {
       name: REPLY_CHANNEL_TOOL_NAME,
@@ -142,13 +139,12 @@ function cloneToolResponseTurn(turn) {
   return { role: 'user', parts }
 }
 
-function makeSyncPair(prompts, { userInput, contextInjection } = {}) {
+function makeSyncPair(prompts, { userInput } = {}) {
   const content = {
     status: 'ready',
     instruction: prompts.syncInstruction
   }
   if (userInput !== undefined) content.user_input = userInput
-  if (contextInjection) content.context_injection = contextInjection
 
   return [
     {
@@ -186,13 +182,12 @@ function makeSyncPair(prompts, { userInput, contextInjection } = {}) {
  * @param {{
  *   contents: Array<{ role: string, parts: Array<object> }>,
  *   systemMessage?: string,
- *   style?: 'meow' | 'neutral',
- *   contextInjection?: string
+ *   style?: 'meow' | 'neutral'
  * }} params
  * @returns {Array<{ role: string, parts: Array<object> }>}
  */
-export function projectReplyChannelContents({ contents = [], systemMessage = '', style = 'meow', contextInjection = '' }) {
-  const prompts = STYLE_PROMPTS[resolveStyle(style)]
+export function projectReplyChannelContents({ contents = [], systemMessage = '', style = 'meow' }) {
+  const prompts = STYLE_PROMPTS[normalizeGeminiReplyChannelStyle(style)]
   const projected = [
     {
       role: 'user',
@@ -232,11 +227,11 @@ export function projectReplyChannelContents({ contents = [], systemMessage = '',
   ]
 
   if (contents.length === 0) {
-    projected.push(...makeSyncPair(prompts, { contextInjection }))
+    projected.push(...makeSyncPair(prompts))
     return projected
   }
 
-  // 找到最后一个普通 user 轮（非真实工具返回），将本轮同步节点（含 contextInjection）稳定挂在其后；
+  // 找到最后一个普通 user 轮（非真实工具返回），将本轮同步节点稳定挂在其后；
   // 这样无论单轮、多轮还是首轮/次轮工具回调，前缀均保持逐字节一致且工具回调末尾不重复追加同步节点。
   let lastPlainUserIndex = -1
   for (let i = contents.length - 1; i >= 0; i--) {
@@ -247,10 +242,7 @@ export function projectReplyChannelContents({ contents = [], systemMessage = '',
   }
 
   const firstUser = extractUserTurnParts(contents[0].parts)
-  projected.push(...makeSyncPair(prompts, {
-    userInput: firstUser.text,
-    ...(lastPlainUserIndex === 0 ? { contextInjection } : {})
-  }))
+  projected.push(...makeSyncPair(prompts, { userInput: firstUser.text }))
   if (firstUser.inlineParts.length > 0) {
     projected.push({ role: 'user', parts: firstUser.inlineParts })
   }
@@ -297,7 +289,7 @@ export function projectReplyChannelContents({ contents = [], systemMessage = '',
         projected.push({ role: 'user', parts: userTurn.inlineParts })
       }
       if (i === lastPlainUserIndex) {
-        projected.push(...makeSyncPair(prompts, { contextInjection }))
+        projected.push(...makeSyncPair(prompts))
       }
     }
   }
