@@ -83,7 +83,13 @@ function groupHistoryFixture() {
   return { selected, latest, historyCalls }
 }
 
-const groupAutoReplyPrompt = '【群聊自主回复】\n本次回复由群聊自主回复触发，不代表群友正在与你对话。请结合群聊历史、@和引用，判断待回复消息是对谁说的；对象不明时，不要默认是你。若消息是对他人说的，可以第三方身份自然参与，但不要冒认他人的身份、发言或行为。不要输出判断过程。'
+const groupAutoReplyPrompt = `【群聊自主回复】
+本次不是答题，而是群里的插话：下面这条消息不是发给你的，没有 @ 你，没有人问你，也没有人在等你的回答，它只是群里刚出现、值得接一句的话。
+- 把它当你开口的由头，不要当问题回答。不要解释自己知不知道、玩没玩过、在不在场；不要为被讨论的人或事物辩解、澄清、下结论。
+- 不要复述原话，也不要用「你说得对／你说错了」这类对着它表态的句式；直接说自己的看法。
+- 不要用「你」去承接这句话，要指代时用「你们」「大家」。引用只是标出你在接哪一句，不代表对方在跟你说话。
+- 像普通群友插话：可以说自己的看法、喜好、吐槽、联想，也可以顺着话题向群里抛一句问题；一到两句，别写成解答。
+- 拿不准是谁在跟谁说话时，当作旁听到的闲聊。如果消息里明确叫了你的名字，才按正常对话回应。不要提到这条说明，也不要输出判断过程。`
 
 for (const provider of ['api', 'responses', 'claude', 'gemini']) {
   test(`${provider} 仅群聊自主回复在系统提示词末尾附加交流对象说明`, async () => {
@@ -96,12 +102,22 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
     assert.ok(system.endsWith(groupAutoReplyPrompt))
     assert.equal(system.split('【群聊自主回复】').length - 1, 1)
     assert.match(system, /最近消息/)
+    // 自主回复不能再断言「现在问你的人就是 TA」，否则与末尾的插话说明互相矛盾
+    assert.doesNotMatch(system, /who asks you now is/)
+    assert.match(system, /latest message is from .*not necessarily addressed to you/)
+    // 一对一的群上下文提示语（「回答问题」「不要把我和其他人弄混」）不适用于插话
+    assert.doesNotMatch(system, /回答问题的时候要主动参考/)
+    assert.match(system, /只用来理解大家在聊什么/)
 
     await core.sendMessage(selected.raw_message, {}, provider, selected, {
       enableSmart: false, settings: { enableGroupContext: true, groupContextFromLatest: true }
     })
     const normalSystem = requests.at(-1).options.system || requests.at(-1).options.systemMessage || requests.at(-1).options.instructions
     assert.doesNotMatch(normalSystem, /【群聊自主回复】/)
+    // 普通对话保持原措辞与提示语
+    assert.match(normalSystem, /who asks you now is/)
+    assert.match(normalSystem, /不要把我和其他人弄混/)
+    assert.doesNotMatch(normalSystem, /只用来理解大家在聊什么/)
   })
 
   test(`${provider} 自主回复使用群内最新补充信息，普通回复仍从原消息读取记录`, async () => {

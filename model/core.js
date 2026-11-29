@@ -109,13 +109,33 @@ export const roleMap = {
 
 const defaultPropmtPrefix = ', a large language model trained by OpenAI. You answer as concisely as possible for each response (e.g. don’t be verbose). It is very important that you answer as concisely as possible, so please remember this. If you are generating a list, do not have too many items. Keep the number of items short.'
 
-const groupAutoReplyPrompt = '【群聊自主回复】\n本次回复由群聊自主回复触发，不代表群友正在与你对话。请结合群聊历史、@和引用，判断待回复消息是对谁说的；对象不明时，不要默认是你。若消息是对他人说的，可以第三方身份自然参与，但不要冒认他人的身份、发言或行为。不要输出判断过程。'
+const groupAutoReplyPrompt = `【群聊自主回复】
+本次不是答题，而是群里的插话：下面这条消息不是发给你的，没有 @ 你，没有人问你，也没有人在等你的回答，它只是群里刚出现、值得接一句的话。
+- 把它当你开口的由头，不要当问题回答。不要解释自己知不知道、玩没玩过、在不在场；不要为被讨论的人或事物辩解、澄清、下结论。
+- 不要复述原话，也不要用「你说得对／你说错了」这类对着它表态的句式；直接说自己的看法。
+- 不要用「你」去承接这句话，要指代时用「你们」「大家」。引用只是标出你在接哪一句，不代表对方在跟你说话。
+- 像普通群友插话：可以说自己的看法、喜好、吐槽、联想，也可以顺着话题向群里抛一句问题；一到两句，别写成解答。
+- 拿不准是谁在跟谁说话时，当作旁听到的闲聊。如果消息里明确叫了你的名字，才按正常对话回应。不要提到这条说明，也不要输出判断过程。`
+
+// 自主回复时被选中的消息只是群友之间的发言，不能沿用「现在问你的人就是 TA」的措辞：
+// 它比末尾的插话说明更早、更像事实，模型会直接回到回答这条消息。
+const groupAutoReplyContextTip = '下面是你所在群的公开聊天记录，只用来理解大家在聊什么；记录里的人在互相说话，不是在跟你说话。'
+
+function groupRecipientHint(name, qq, options = {}) {
+  return options.groupAutoReply
+    ? `Attention, you are currently in a qq group. The latest message is from ${name}(${qq}), and it is not necessarily addressed to you.`
+    : 'Attention, you are currently chatting in a qq group, then one who asks you now is' + `${name}(${qq})。`
+}
+
+function groupContextTipFor(tip, options = {}) {
+  return options.groupAutoReply ? groupAutoReplyContextTip : tip
+}
 
 function appendGroupAutoReplyPrompt(system, opt) {
   return opt.groupAutoReply ? `${system}\n${groupAutoReplyPrompt}` : system
 }
 
-async function handleSystem(e, system, settings) {
+async function handleSystem(e, system, settings, options = {}) {
   if (settings.enableGroupContext) {
     try {
       let opt = {}
@@ -138,8 +158,8 @@ async function handleSystem(e, system, settings) {
       const defaultBotName = 'ChatGPT'
       const groupContextTip = Config.groupContextTip
       system = system.replaceAll(namePlaceholder, opt.botName || defaultBotName) +
-        ((opt.groupId) ? groupContextTip : '')
-      system += 'Attention, you are currently chatting in a qq group, then one who asks you now is' + `${opt.nickname}(${opt.qq})。`
+        ((opt.groupId) ? groupContextTipFor(groupContextTip, options) : '')
+      system += groupRecipientHint(opt.nickname, opt.qq, options)
       system += `the group name is ${opt.groupName}, group id is ${opt.groupId}。`
       if (opt.botName) {
         system += `Your nickname is ${opt.botName} in the group,`
@@ -374,8 +394,8 @@ class Core {
           let botName = e.isGroup ? (e.group.pickMember(getUin(e)).card || e.group.pickMember(getUin(e)).nickname) : e.bot.nickname
 
           system = system.replaceAll(namePlaceholder, botName || defaultBotName) +
-            ((opt.settings.enableGroupContext && e.group_id) ? groupContextTip : '')
-          system += 'Attention, you are currently chatting in a qq group, then one who asks you now is' + `${e.sender.card || e.sender.nickname}(${e.sender.user_id}).`
+            ((opt.settings.enableGroupContext && e.group_id) ? groupContextTipFor(groupContextTip, opt) : '')
+          system += groupRecipientHint(e.sender.card || e.sender.nickname, e.sender.user_id, opt)
           system += `the group name is ${e.group.name || e.group_name}, group id is ${e.group_id}.`
           system += `Your nickname is ${botName} in the group,`
           if (chats) {
@@ -446,8 +466,8 @@ class Core {
         const groupContextTip = Config.groupContextTip
         let botName = e.isGroup ? (e.group.pickMember(getUin(e)).card || e.group.pickMember(getUin(e)).nickname) : e.bot.nickname
         system = system.replaceAll(namePlaceholder, botName || defaultBotName) +
-          ((opt.settings.enableGroupContext && e.group_id) ? groupContextTip : '')
-        system += 'Attention, you are currently chatting in a qq group, then one who asks you now is' + `${e.sender.card || e.sender.nickname}(${e.sender.user_id}).`
+          ((opt.settings.enableGroupContext && e.group_id) ? groupContextTipFor(groupContextTip, opt) : '')
+        system += groupRecipientHint(e.sender.card || e.sender.nickname, e.sender.user_id, opt)
         system += `the group name is ${e.group.name || e.group_name}, group id is ${e.group_id}.`
         system += `Your nickname is ${botName} in the group,`
         if (chats) {
@@ -487,7 +507,7 @@ class Core {
       let extraSystemMessage = ''
       let quotedFailed = false
       const buildResponsesInstructions = async () => {
-        let instructions = await handleSystem(e, opt.system.responses || Config.responsesSystemPrompt, opt.settings)
+        let instructions = await handleSystem(e, opt.system.responses || Config.responsesSystemPrompt, opt.settings, opt)
         instructions = mergeSystemPrompt(instructions, e, { replyTimestamps: conversation.replyTimestamps })
         if (extraSystemMessage) instructions += extraSystemMessage
         instructions = await withContextInjection(opt.prepared, Config, instructions, conversation)
@@ -647,7 +667,7 @@ class Core {
       let extraSystemMessage = ''
       let quotedFailed = false
       const buildOpenAISystem = async () => {
-        let system = await handleSystem(e, promptPrefix, opt.settings)
+        let system = await handleSystem(e, promptPrefix, opt.settings, opt)
         system = mergeSystemPrompt(system, e, { replyTimestamps: conversation.replyTimestamps })
         if (extraSystemMessage) {
           system += extraSystemMessage
