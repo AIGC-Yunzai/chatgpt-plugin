@@ -844,14 +844,14 @@ export function supportGuoba() {
                 field: 'geminiReplyChannel',
                 defaultValue: providerDefaults.gemini.geminiReplyChannel,
                 label: '回复通道协议',
-                bottomHelpMessage: '开启后将该条目的对话上下文实时投影为工具调用流并通过终结回复工具输出正文（落库保持纯对话）；禁用工具或开启原生搜索/代码执行时自动旁路；开启后推荐将上方思考程度设为 low',
+                bottomHelpMessage: '开启后，将完全破限Gemini，绕过外审的敏感词检测。Gemini 改用「调用工具」的方式交回复：正文由终结回复工具带回，思考单独走思维链，长回复更不容易被截断或拒答；聊天记录里仍只保存干净的对话，随时开关都不用清历史。只对本条目生效，识图等其他 Gemini 条目不受影响；禁用工具、或开启原生搜索/代码执行时自动旁路（不生效）。开启后推荐把上方「思考程度」设为 low。协议与提示词参考 Meowssiah 2.1.7 预设，原作者 SoliUmbra（Discord「类脑 OΔYΣΣEIA」）。',
                 component: 'Switch'
               },
               {
                 field: 'geminiReplyChannelStyle',
                 defaultValue: providerDefaults.gemini.geminiReplyChannelStyle,
                 label: '回复通道风格',
-                bottomHelpMessage: '仅在开启回复通道协议时生效；猫神原味（meow）附带原味过场与外置思考引导，中性通道（neutral）为纯中性传输壳',
+                bottomHelpMessage: '仅在开启回复通道协议时生效。猫神原味（meow）：沿用 Meowssiah 2.1.7 的小猫之神过场段和软萌外置思考引导，效果最接近原预设；中性通道（neutral）：去掉猫神人设和口癖，只保留中性的传输与思考引导。两种风格只影响协议外壳，正文仍严格按你填的设定来写。',
                 component: 'Select',
                 componentProps: {
                   options: [
