@@ -2,6 +2,8 @@
 
 Status: done
 
+> 后续变更：配置键 `geminiReplyChannel` 已合并为三态 `geminiReplyChannelMode`（`off | meow | neutral`，默认 `off`）。本文所说的「开启回复通道协议」在运行时对应 `mode !== 'off'`，客户端请求参数形状未变。见 `.scratch/gemini-reply-channel-mode/spec.md`。
+
 **What to build:** 在 `CustomGoogleGeminiClient.sendMessage` 上打通无外部真实工具场景下的**回复通道协议**完整闭环（含编排层与客户端层互斥旁路门控）：发包时实时将干净历史投影为**静态基线** + 历史回复工具流 + 末尾同步节点，强制调用**终结回复工具**（`soliumbra_reply`），解包正文与外置思考分别进入 `text` 与 `thinking_text`，同时保持落库历史为干净纯对话。
 
 **Blocked by:** `.scratch/gemini-reply-channel/issues/01-provider-config-and-guoba.md`

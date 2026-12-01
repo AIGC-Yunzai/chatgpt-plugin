@@ -6,9 +6,17 @@ export const PROVIDER_FIELDS = {
   api: ['apiKey', 'openAiBaseUrl', 'model', 'promptPrefixOverride', 'temperature', 'reasoningEffort', 'apiMaxToken', 'maxModelTokens', 'apiStream'],
   responses: ['responsesApiKey', 'responsesApiBaseUrl', 'responsesModel', 'responsesSystemPrompt', 'responsesTemperature', 'responsesReasoningEffort', 'responsesApiMaxToken', 'responsesMaxModelTokens', 'responsesStore', 'responsesFileSearchVectorStoreIds', 'responsesFileSearchMaxNumResults'],
   claude: ['claudeApiKey', 'claudeApiBaseUrl', 'claudeApiModel', 'claudeSystemPrompt', 'claudeApiTemperature', 'claudeApiMaxToken'],
-  gemini: ['geminiKey', 'geminiBaseUrl', 'geminiModel', 'geminiPrompt', 'gemini_temperature', 'geminiThinkingLevel', 'geminiMaxOutputTokens', 'geminiEnableGoogleSearch', 'geminiEnableCodeExecution', 'geminiReplyChannel', 'geminiReplyChannelStyle']
+  gemini: ['geminiKey', 'geminiBaseUrl', 'geminiModel', 'geminiPrompt', 'gemini_temperature', 'geminiThinkingLevel', 'geminiMaxOutputTokens', 'geminiEnableGoogleSearch', 'geminiEnableCodeExecution', 'geminiReplyChannelMode']
 }
+const GEMINI_REPLY_CHANNEL_MODES = new Set(['off', 'meow', 'neutral'])
 const GEMINI_REPLY_CHANNEL_STYLES = new Set(['meow', 'neutral'])
+/**
+ * 三态非法值一律归 off：这条协议会完整破限并改写请求结构，坏配置必须失败到关闭一侧，
+ * 不能像风格那样回退到某个「看起来能用」的默认值把协议打开。
+ */
+export function normalizeGeminiReplyChannelMode(value) {
+  return GEMINI_REPLY_CHANNEL_MODES.has(value) ? value : 'off'
+}
 export function normalizeGeminiReplyChannelStyle(value) {
   return GEMINI_REPLY_CHANNEL_STYLES.has(value) ? value : 'meow'
 }
@@ -65,8 +73,7 @@ export function normalizeProviders(config, defaults) {
       if (Array.isArray(row[model])) row[model] = row[model][0] || ''
       row[URL_FIELDS[type]] = String(row[URL_FIELDS[type]] ?? '').trim().replace(/\/+$/, '')
       if (type === 'gemini') {
-        row.geminiReplyChannel = row.geminiReplyChannel === true
-        row.geminiReplyChannelStyle = normalizeGeminiReplyChannelStyle(row.geminiReplyChannelStyle)
+        row.geminiReplyChannelMode = normalizeGeminiReplyChannelMode(row.geminiReplyChannelMode)
       }
       return row
     })

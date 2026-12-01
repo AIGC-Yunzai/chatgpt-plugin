@@ -148,8 +148,8 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
 
   test(`${provider} 显式禁用本地和内置 tools，保留普通提示词与模型参数`, async () => {
     const geminiRow = Config.getConfig().modelProviders.gemini[0]
-    const prevReplyChannel = geminiRow.geminiReplyChannel
-    if (provider === 'gemini') geminiRow.geminiReplyChannel = true
+    const prevReplyChannelMode = geminiRow.geminiReplyChannelMode
+    if (provider === 'gemini') geminiRow.geminiReplyChannelMode = 'meow'
     try {
       const result = await core.sendMessage('问题', {}, provider, event, { disableTools: true })
       assert.equal(result.text, '正常回复')
@@ -163,7 +163,7 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
       if (provider === 'api') assert.match(request.options.systemMessage, /^You are 测试称呼 /)
       assert.ok(request.options.system || request.options.systemMessage || request.options.instructions)
     } finally {
-      geminiRow.geminiReplyChannel = prevReplyChannel
+      geminiRow.geminiReplyChannelMode = prevReplyChannelMode
     }
   })
 
@@ -465,8 +465,15 @@ test('Core 进入 Gemini 路径按命中条目透传回复通道协议配置且�
     geminiKey: 'test-key',
     geminiModel: 'gemini-2.5-pro',
     geminiThinkingLevel: 'high',
-    geminiReplyChannel: true,
-    geminiReplyChannelStyle: 'neutral'
+    geminiReplyChannelMode: 'neutral'
+  }, {
+    ...providerDefaults.gemini,
+    id: 'gemini-channel-meow',
+    name: 'gemini-channel-meow',
+    geminiKey: 'test-key',
+    geminiModel: 'gemini-2.5-pro',
+    geminiThinkingLevel: 'low',
+    geminiReplyChannelMode: 'meow'
   })
   try {
     await core.sendMessage('你好', {}, 'gemini-channel', event, { enableSmart: false })
@@ -474,6 +481,13 @@ test('Core 进入 Gemini 路径按命中条目透传回复通道协议配置且�
     assert.equal(onReq.options.geminiReplyChannel, true)
     assert.equal(onReq.options.geminiReplyChannelStyle, 'neutral')
     assert.equal(onReq.options.thinkingLevel, 'high')
+
+    // 开启态的另一种风格也要各自成对透传，且不互相串用
+    await core.sendMessage('你好', {}, 'gemini-channel-meow', event, { enableSmart: false })
+    const meowReq = requests.at(-1)
+    assert.equal(meowReq.options.geminiReplyChannel, true)
+    assert.equal(meowReq.options.geminiReplyChannelStyle, 'meow')
+    assert.equal(meowReq.options.thinkingLevel, 'low')
 
     await core.sendMessage('你好', {}, 'gemini-channel', event, { enableSmart: false, disableTools: true })
     const bypassedReq = requests.at(-1)
@@ -525,8 +539,7 @@ test('Core Gemini 开启回复通道协议时将 session 与 turn 上下文注�
       geminiPrompt: '固定静态设定',
       geminiEnableGoogleSearch: false,
       geminiEnableCodeExecution: false,
-      geminiReplyChannel: true,
-      geminiReplyChannelStyle: 'meow'
+      geminiReplyChannelMode: 'meow'
     },
     {
       ...providerDefaults.gemini,
@@ -537,7 +550,7 @@ test('Core Gemini 开启回复通道协议时将 session 与 turn 上下文注�
       geminiPrompt: '固定静态设定',
       geminiEnableGoogleSearch: true,
       geminiEnableCodeExecution: false,
-      geminiReplyChannel: true
+      geminiReplyChannelMode: 'meow'
     },
     {
       ...providerDefaults.gemini,
@@ -548,7 +561,7 @@ test('Core Gemini 开启回复通道协议时将 session 与 turn 上下文注�
       geminiPrompt: '固定静态设定',
       geminiEnableGoogleSearch: false,
       geminiEnableCodeExecution: true,
-      geminiReplyChannel: true
+      geminiReplyChannelMode: 'meow'
     }
   )
 
@@ -627,7 +640,7 @@ test('Core Gemini 主备回退（开↔关回复通道协议混用）不通过 p
       geminiPrompt: '主静态设定',
       geminiEnableGoogleSearch: false,
       geminiEnableCodeExecution: false,
-      geminiReplyChannel: true
+      geminiReplyChannelMode: 'meow'
     },
     {
       ...providerDefaults.gemini,
@@ -638,7 +651,7 @@ test('Core Gemini 主备回退（开↔关回复通道协议混用）不通过 p
       geminiPrompt: '主静态设定',
       geminiEnableGoogleSearch: false,
       geminiEnableCodeExecution: false,
-      geminiReplyChannel: false
+      geminiReplyChannelMode: 'off'
     }
   )
 
@@ -666,8 +679,11 @@ test('Core Gemini 主备回退（开↔关回复通道协议混用）不通过 p
   const primaryOn = onToOffAttempts[0]
   const backupOff = onToOffAttempts.at(-1)
   assert.equal(primaryOn.options.contextInjection, '【主备测试注入】动态记忆片段')
+  assert.equal(primaryOn.options.geminiReplyChannel, true)
+  assert.equal(primaryOn.options.geminiReplyChannelStyle, 'meow')
   assert.ok(!primaryOn.options.system.includes('【主备测试注入】'), '主开协议时注入不得进 option.system')
   assert.equal(backupOff.options.contextInjection, undefined)
+  assert.equal(backupOff.options.geminiReplyChannel, false)
   assert.ok(backupOff.options.system.includes('【主备测试注入】动态记忆片段'), '备关协议回退时不得因 prepared.system 漏掉上下文注入')
 
   // 方向 2：主关协议 -> 失败回退 -> 备开协议（备不得把注入串进 option.system）
@@ -685,7 +701,10 @@ test('Core Gemini 主备回退（开↔关回复通道协议混用）不通过 p
   const primaryOff = offToOnAttempts[0]
   const backupOn = offToOnAttempts.at(-1)
   assert.equal(primaryOff.options.contextInjection, undefined)
+  assert.equal(primaryOff.options.geminiReplyChannel, false)
   assert.ok(primaryOff.options.system.includes('【主备测试注入】动态记忆片段'), '主关协议时注入应在 option.system')
   assert.equal(backupOn.options.contextInjection, '【主备测试注入】动态记忆片段')
+  assert.equal(backupOn.options.geminiReplyChannel, true)
+  assert.equal(backupOn.options.geminiReplyChannelStyle, 'meow')
   assert.ok(!backupOn.options.system.includes('【主备测试注入】'), '备开协议回退时不得因 prepared.system 串入上下文注入')
 })

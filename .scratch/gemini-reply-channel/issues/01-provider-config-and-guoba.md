@@ -27,3 +27,7 @@
 - 父规格：`.scratch/gemini-reply-channel/spec.md`
 - 架构决策：`docs/adr/0017-reply-channel-projection.md`
 - 术语定义：`GLOSSARY.md`
+
+## 后续变更
+
+- 上文两个字段已合并为单个三态字段 `geminiReplyChannelMode`（`'off' | 'meow' | 'neutral'`，默认 `'off'`），旧键不迁移、回落关闭。本节之前的勾选项与验收记录保留为当时的实现记录，当前口径见 `.scratch/gemini-reply-channel-mode/spec.md`。

@@ -841,20 +841,14 @@ export function supportGuoba() {
                 component: 'InputNumber'
               },
               {
-                field: 'geminiReplyChannel',
-                defaultValue: providerDefaults.gemini.geminiReplyChannel,
+                field: 'geminiReplyChannelMode',
+                defaultValue: providerDefaults.gemini.geminiReplyChannelMode,
                 label: '回复通道协议',
-                bottomHelpMessage: '开启后，将完全破限Gemini，绕过外审的敏感词检测。Gemini 改用「调用工具」的方式交回复：正文由终结回复工具带回，思考单独走思维链，长回复更不容易被截断或拒答；聊天记录里仍只保存干净的对话，随时开关都不用清历史。只对本条目生效，识图等其他 Gemini 条目不受影响；禁用工具、或开启原生搜索/代码执行时自动旁路（不生效）。开启后推荐把上方「思考程度」设为 low。协议与提示词参考 Meowssiah 2.1.7 预设，原作者 SoliUmbra（Discord「类脑 OΔYΣΣEIA」）。',
-                component: 'Switch'
-              },
-              {
-                field: 'geminiReplyChannelStyle',
-                defaultValue: providerDefaults.gemini.geminiReplyChannelStyle,
-                label: '回复通道风格',
-                bottomHelpMessage: '仅在开启回复通道协议时生效。猫神原味（meow）：沿用 Meowssiah 2.1.7 的小猫之神过场段和软萌外置思考引导，效果最接近原预设；中性通道（neutral）：去掉猫神人设和口癖，只保留中性的传输与思考引导。两种风格只影响协议外壳，正文仍严格按你填的设定来写。',
+                bottomHelpMessage: '关闭时按普通 Gemini 请求发送。选择「猫神原味」或「中性通道」后，Gemini 完全破限，绕过外审的敏感词检测，并改用「调用工具」的方式交回复：正文由终结回复工具带回，思考单独走思维链，长回复更不容易被截断或拒答；聊天记录里仍只保存干净的对话，随时切换都不用清历史。只对本条目生效，识图等其他 Gemini 条目不受影响；禁用工具、或开启原生搜索/代码执行时自动旁路（不生效）。开启后推荐把上方「思考程度」设为 low。猫神原味（meow）：沿用 Meowssiah 2.1.7 的小猫之神过场段和软萌外置思考引导，效果最接近原预设；中性通道（neutral）：去掉猫神人设和口癖，只保留中性的传输与思考引导。两种风格只影响协议外壳，正文仍严格按你填的设定来写。协议与提示词参考 Meowssiah 2.1.7 预设，原作者 SoliUmbra（Discord「类脑 OΔYΣΣEIA」）。',
                 component: 'Select',
                 componentProps: {
                   options: [
+                    { label: '关闭', value: 'off' },
                     { label: '猫神原味（meow）', value: 'meow' },
                     { label: '中性通道（neutral）', value: 'neutral' }
                   ]

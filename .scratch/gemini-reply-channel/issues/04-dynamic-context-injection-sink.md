@@ -2,6 +2,8 @@
 
 Status: done
 
+> 后续变更：配置键 `geminiReplyChannel` 已合并为三态 `geminiReplyChannelMode`（`off | meow | neutral`，默认 `off`）。本文所说的「开启回复通道协议」在运行时对应 `mode !== 'off'`，客户端请求参数形状未变。见 `.scratch/gemini-reply-channel-mode/spec.md`。
+
 **What to build:** 在 `model/core.js` 的 Gemini 路径中，开启**回复通道协议**时将当轮拉取到的整份**上下文注入**内容（含 `turn` 与 `session` 条目产出）从静态系统提示中剥离，下沉写入末尾同步节点的**工具返回**载荷中，使未开启群聊上下文时的**静态基线**跨轮保持逐字节一致以维持前缀缓存，并避免主备提供商回退时因共享缓存互相串用。
 
 **Blocked by:** `.scratch/gemini-reply-channel/issues/02-reply-channel-core-loop.md`

@@ -1,5 +1,5 @@
 import { resolveProvider, providerConfig, providerConversationKey } from '../utils/providers.js'
-import { PROMPT_FIELDS, KEY_FIELDS, providerLabel, connectionVersion, normalizeGeminiReplyChannelStyle } from '../utils/providerProfiles.js'
+import { PROMPT_FIELDS, KEY_FIELDS, providerLabel, connectionVersion, normalizeGeminiReplyChannelMode } from '../utils/providerProfiles.js'
 import { createAttemptHistory, runProviderFallback } from '../utils/providerFallback.js'
 import {
   Config
@@ -429,6 +429,8 @@ class Core {
         providerName: opt.providerName,
         debug: Config.debug
       })
+      // 面板上的三态在边界派生成客户端既有的「开关 + 风格」请求契约，协议引擎不感知三态
+      const replyChannelMode = normalizeGeminiReplyChannelMode(Config.geminiReplyChannelMode)
       let option = {
         stream: false,
         onProgress: (data) => {
@@ -442,8 +444,8 @@ class Core {
         codeExecution: !opt.disableTools && Config.geminiEnableCodeExecution, // Gemini 原生代码执行，开启后无法使用智能模式，默认关闭
         paimon_globalInnerOs: Config.paimon_globalInnerOs,
         thinkingLevel: Config.geminiThinkingLevel || '',
-        geminiReplyChannel: !opt.disableTools && Config.geminiReplyChannel === true,
-        geminiReplyChannelStyle: normalizeGeminiReplyChannelStyle(Config.geminiReplyChannelStyle)
+        geminiReplyChannel: !opt.disableTools && replyChannelMode !== 'off',
+        geminiReplyChannelStyle: replyChannelMode === 'neutral' ? 'neutral' : 'meow'
       }
 
       // 记录点: opt.medias —— 引用图统一走 quotedImage
