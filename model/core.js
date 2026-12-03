@@ -1,4 +1,4 @@
-import { resolveProvider, providerConfig, providerConversationKey } from '../utils/providers.js'
+import { resolveProvider, resolveProviderForEvent, providerConfig, providerConversationKey } from '../utils/providers.js'
 import { PROMPT_FIELDS, KEY_FIELDS, providerLabel, connectionVersion, normalizeGeminiReplyChannelMode } from '../utils/providerProfiles.js'
 import { createAttemptHistory, runProviderFallback } from '../utils/providerFallback.js'
 import {
@@ -252,9 +252,16 @@ function applyQuotedMedias(option, medias) {
 class Core {
   async sendMessage(prompt, conversation = {}, use, e, opt = {}) {
     const source = opt.providerSource || structuredClone(Config.getConfig())
-    const main = resolveProvider(use || source.defaultProviderId, source)
-    const backup = opt.allowFallback && source.fallbackProviderId ? resolveProvider(source.fallbackProviderId, source) : null
-    if (backup && (backup.type !== main.type || backup.id === main.id)) throw new Error('失败回退配置与主模型不匹配，请在锅巴重新选择')
+    const main = (!use || use === 'current') ? resolveProviderForEvent(e, source) : resolveProvider(use, source)
+    let backup = opt.allowFallback && source.fallbackProviderId ? resolveProvider(source.fallbackProviderId, source) : null
+    if (backup && (backup.type !== main.type || backup.id === main.id)) {
+      // 命中账号绑定条目时，全局回退可能与当前绑定条目跨协议或恰为同一条目，此时安全跳过回退而非阻断对话
+      if (main.id !== source.defaultProviderId) {
+        backup = null
+      } else {
+        throw new Error('失败回退配置与主模型不匹配，请在锅巴重新选择')
+      }
+    }
     const prepared = {}
     const owner = this
     return runProviderFallback(main, backup, async (row, state) => {
@@ -326,6 +333,18 @@ class Core {
     // 调用方可按次禁用工具，不能临时修改全局配置而影响并发普通对话。
     if (opt.disableTools) opt.enableSmart = false
     use = normalizeChatMode(use)
+    const toolOptions = {
+      enableMcp: Boolean(Config.enableMcp) && Config.providerEnableMcp !== false
+    }
+    const hooksConfig = (Boolean(Config.enableHooks) && Config.enableContextInjection !== false)
+      ? Config
+      : { enableHooks: false }
+    // 缓存只保留不含上下文注入与引用图失败提示的基础 system，防止主备开关不一致时串用
+    const finalizeTurnSystem = async (rawSystem, quotedFailed) => {
+      const baseSystem = resolveTurnSystem(opt.prepared, rawSystem, false)
+      const turnSystem = await withContextInjection(opt.prepared, hooksConfig, baseSystem, conversation)
+      return appendGroupAutoReplyPrompt(resolveTurnSystem(opt.prepared, turnSystem, quotedFailed, { useCache: false }), opt)
+    }
     // 兜底 null：调用方总是传对象，超时由下面各分支自行决定
     conversation = conversation || {}
     if (Config.debug) {
@@ -367,7 +386,7 @@ class Core {
             funcMap,
             promptAddition,
             systemAddition
-          } = await collectTools(e)
+          } = await collectTools(e, toolOptions)
           claudeTools = Object.keys(funcMap).map(k => funcMap[k].tool)
           promptAddition && (promptForClaude += promptAddition)
           systemAddition && (system += systemAddition)
@@ -412,10 +431,7 @@ class Core {
         option.system = system
         const quoted = await collectQuotedImages(e, opt.prepared)
         applyQuotedMedias(option, quoted.medias)
-        // 上下文注入：文本记忆在 prepared 上，一轮只拉取一次（docs/adr/0016）
-        option.system = await withContextInjection(opt.prepared, Config, option.system, conversation)
-        // 缓存存基础 system（含上下文注入文本）；提示按本次尝试单独追加（prepared 跨主备复用）
-        option.system = appendGroupAutoReplyPrompt(resolveTurnSystem(opt.prepared, option.system, quoted.failed > 0), opt)
+        option.system = await finalizeTurnSystem(option.system, quoted.failed > 0)
         return await client.sendMessage(promptForClaude, option)
       }
     } else if (use === 'gemini') { // 使用接口 ##############################
@@ -456,7 +472,7 @@ class Core {
       if (opt.enableSmart) {
         const {
           funcMap
-        } = await collectTools(e)
+        } = await collectTools(e, toolOptions)
         let tools = Object.keys(funcMap).map(k => funcMap[k].tool)
         client.addTools(tools)
       }
@@ -505,10 +521,10 @@ class Core {
       const baseSystem = resolveTurnSystem(opt.prepared, option.system, false)
       let turnSystem = baseSystem
       if (shouldUseGeminiReplyChannel(option)) {
-        const contextInjection = await getContextInjection(opt.prepared, Config, conversation)
+        const contextInjection = await getContextInjection(opt.prepared, hooksConfig, conversation)
         if (contextInjection) option.contextInjection = contextInjection
       } else {
-        turnSystem = await withContextInjection(opt.prepared, Config, baseSystem, conversation)
+        turnSystem = await withContextInjection(opt.prepared, hooksConfig, baseSystem, conversation)
       }
       option.system = appendGroupAutoReplyPrompt(resolveTurnSystem(opt.prepared, turnSystem, quotedFailed, { useCache: false }), opt)
       return await client.sendMessage(prompt, option)
@@ -524,8 +540,7 @@ class Core {
         let instructions = await handleSystem(e, opt.system.responses || Config.responsesSystemPrompt, opt.settings, opt)
         instructions = mergeSystemPrompt(instructions, e, { replyTimestamps: conversation.replyTimestamps })
         if (extraSystemMessage) instructions += extraSystemMessage
-        instructions = await withContextInjection(opt.prepared, Config, instructions, conversation)
-        return appendGroupAutoReplyPrompt(instructions, opt)
+        return instructions
       }
 
       const client = new ResponsesAPI({
@@ -549,7 +564,7 @@ class Core {
       if (opt.enableSmart) {
         isAdmin = ['admin', 'owner'].includes(e.sender.role)
         sender = e.sender.user_id
-        const { funcMap: collectedFuncMap, promptAddition, systemAddition } = await collectTools(e)
+        const { funcMap: collectedFuncMap, promptAddition, systemAddition } = await collectTools(e, toolOptions)
         funcMap = collectedFuncMap
         promptAddition && (prompt += promptAddition)
         extraSystemMessage = systemAddition || ''
@@ -584,7 +599,7 @@ class Core {
         : prompt
       const currentInput = Array.isArray(initialInput) ? initialInput : [{ role: 'user', content: initialInput }]
       if (!Config.responsesStore || !conversation.previousResponseId) initialInput = [...(conversation.messages || []).filter(m => ['user', 'assistant'].includes(m.role)), ...currentInput]
-      instructions = resolveTurnSystem(opt.prepared, instructions, quotedFailed)
+      instructions = await finalizeTurnSystem(instructions, quotedFailed)
       const statelessToolInput = Array.isArray(initialInput)
         ? [...initialInput]
         : [{ role: 'user', content: initialInput }]
@@ -686,10 +701,9 @@ class Core {
         if (extraSystemMessage) {
           system += extraSystemMessage
         }
-        system = await withContextInjection(opt.prepared, Config, system, conversation)
-        return appendGroupAutoReplyPrompt(system, opt)
+        return system
       }
-      // 引用图先取：失败提示按每次尝试单独追加（缓存存基础 system，含上下文注入文本）
+      // 引用图先取：基础 system 缓存不含上下文注入与失败提示，防止主备开关不一致时串用
       const quoted = await collectQuotedImages(e, opt.prepared)
       const quotedMedias = quoted.medias
       quotedFailed = quoted.failed > 0
@@ -735,7 +749,7 @@ class Core {
 
       /** 定义OpenAI格式请求 */
       const sendOpenAI = async (messageContent, sendOption) => {
-        sendOption.systemMessage = resolveTurnSystem(opt.prepared, sendOption.systemMessage, quotedFailed, { useCache: true })
+        sendOption.systemMessage = await finalizeTurnSystem(sendOption.systemMessage, quotedFailed)
         return await this.chatGPTApi.sendMessage(messageContent, sendOption)
       }
 
@@ -746,7 +760,7 @@ class Core {
           funcMap,
           promptAddition,
           systemAddition
-        } = await collectTools(e)
+        } = await collectTools(e, toolOptions)
         if (!option.completionParams) {
           option.completionParams = {}
         }
@@ -1045,9 +1059,10 @@ async function executeResponsesToolCalls(core, e, toolCalls, funcMap, isAdmin, s
 /**
  * 收集tools
  * @param e
+ * @param {{ enableMcp?: boolean }} [options]
  * @return {Promise<{systemAddition, funcMap: {}, promptAddition: string}>}
  */
-async function collectTools(e) {
+async function collectTools(e, { enableMcp = Config.enableMcp } = {}) {
   /** 搜索/网络来源 总工具 */
   const serpToolMap = {
     'geminiSearchTool': GeminiSearchTool,
@@ -1168,7 +1183,7 @@ async function collectTools(e) {
   }
 
   // 加载已启用的通用 MCP 工具
-  if (Config.enableMcp) {
+  if (enableMcp) {
     try {
       const mcpTools = McpManager.getTools()
       mcpTools.forEach(mcpTool => {

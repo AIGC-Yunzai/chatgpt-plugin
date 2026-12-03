@@ -50,9 +50,9 @@ async function pickMemberAsync (e, userId) {
   })
 }
 
-export async function generateSuggestedResponse (conversations) {
+export async function generateSuggestedResponse (conversations, providerId = Config.defaultProviderId) {
   let prompt = 'Attention! you do not need to answer any question according to the provided conversation! \nYou are a suggested questions generator, you should generate three suggested questions according to the provided conversation for the user in the next turn, the three questions should not be too long, and must be superated with newline. The suggested questions should be suitable in the context of the provided conversation, and should not be too long. \nNow give your 3 suggested questions, use the same language with the user.'
   const { SubLLM } = await import('../model/SubLLM.js')
-  const llm = new SubLLM({ provider: Config.defaultProviderId, systemPrompt: prompt })
+  const llm = new SubLLM({ provider: providerId || Config.defaultProviderId, systemPrompt: prompt })
   return (await llm.chat(JSON.stringify(conversations))).text
 }

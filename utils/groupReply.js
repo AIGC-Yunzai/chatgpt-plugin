@@ -1,4 +1,4 @@
-import { resolveProvider } from './providers.js'
+import { resolveProvider, resolveProviderForEvent } from './providers.js'
 import { Config } from './config.js'
 import { defaultGroupReplyDecisionPrompt, normalizeGroupReplyConfig } from './groupReplyConfig.js'
 import { isBotReplyAllowed } from './botReplyWhitelist.js'
@@ -207,7 +207,9 @@ class GroupReplyManager {
         }
       }
       if (!candidates.size || !valid()) return
-      const provider = config.provider === 'current' ? Config.defaultProviderId : config.provider
+      const provider = config.provider === 'current'
+        ? resolveProviderForEvent({ self_id: state.context.self_id }).id
+        : config.provider
       if (!resolveProvider(provider)) throw new Error(`回复判断不支持当前模式 ${provider}`)
       const { SubLLM } = await import('../model/SubLLM.js')
       if (!valid()) return

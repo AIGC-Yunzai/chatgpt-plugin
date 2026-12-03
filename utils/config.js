@@ -255,6 +255,7 @@ const defaultConfig = {
   geminiBaseUrl: 'https://gemini-proxy1.588686.xyz/',
   geminiTemperature: 0.9,
   geminiMaxOutputTokens: 65536,
+  geminiMaxModelTokens: 128000,
   sunoSessToken: '',
   sunoClientToken: '',
   enableChatSuno: false,
@@ -263,6 +264,7 @@ const defaultConfig = {
   claudeApiKey: '',
   claudeApiBaseUrl: 'http://claude-api.xiaodaimao.com',
   claudeApiMaxToken: 65536,
+  claudeMaxModelTokens: 128000,
   claudeApiTemperature: 0.8,
   claudeApiModel: '', // claude-3-opus-20240229 claude-3-sonnet-20240229
   claudeSystemPrompt: '', // claude api 设定
@@ -410,7 +412,7 @@ const legacyDefaults = lodash.cloneDeep(defaultConfig)
 for (const field of Object.values(PROVIDER_FIELDS).flat()) delete defaultConfig[field]
 for (const field of ['gemini_fallbackModel', 'gemini_vqa_model', 'geminiSearchModel', 'geminiTemperature']) delete defaultConfig[field]
 Object.assign(defaultConfig, {
-  providerConfigVersion: 1, modelProviders: emptyProviders(), defaultProviderId: '', fallbackProviderId: '',
+  providerConfigVersion: 1, modelProviders: emptyProviders(), providerInputControls: [], defaultProviderId: '', fallbackProviderId: '',
   imageProviderId: '', videoProviderId: '', geminiSearchProviderId: '', translateSource: '',
   // 刻意与 providerConfigVersion 一起放在 legacyDefaults 快照之后：迁移判定要能区分
   // 「用户文件里没有这个键」（老配置，需要迁移）与「默认值」（新装实例，无需迁移）
@@ -543,6 +545,7 @@ function saveDiff(target) {
     // TODO: 2个月后(2027年1月8日)移除 commit 5bb9f8a61d68982f97ac8d52afbca2979c9fbe11 及之前初代的配置文件迁移源码
     nestedChange.providerConfigVersion = 1
     nestedChange.modelProviders = candidate.modelProviders
+    nestedChange.providerInputControls = lodash.cloneDeep(candidate.providerInputControls)
     // 迁移标记同理必须显式落盘：它的值恰好等于 defaultConfig 里的值，差量保存会把它整条略过，
     // 于是下次启动又判定为「未迁移」，用户在锅巴里取消掉的项会被重新追加回来
     nestedChange.toolGroupAdminArrMigration = TOOL_GROUP_ADMIN_ARR_MIGRATION
@@ -607,7 +610,7 @@ export const Config = new Proxy(config, {
     if (property === 'commit') {
       return candidate => {
         const next = lodash.cloneDeep(candidate)
-        normalizeProviders(next, providerDefaults)
+        normalizeProviders(next, providerDefaults, target)
         if (!saveDiff(next)) throw new Error('配置保存失败')
         Object.assign(target, next)
         return true

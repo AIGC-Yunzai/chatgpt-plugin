@@ -5,8 +5,15 @@ export const PROVIDER_LABELS = { api: 'Chat API', responses: 'Responses API', cl
 export const PROVIDER_FIELDS = {
   api: ['apiKey', 'openAiBaseUrl', 'model', 'promptPrefixOverride', 'temperature', 'reasoningEffort', 'apiMaxToken', 'maxModelTokens', 'apiStream'],
   responses: ['responsesApiKey', 'responsesApiBaseUrl', 'responsesModel', 'responsesSystemPrompt', 'responsesTemperature', 'responsesReasoningEffort', 'responsesApiMaxToken', 'responsesMaxModelTokens', 'responsesStore', 'responsesFileSearchVectorStoreIds', 'responsesFileSearchMaxNumResults'],
-  claude: ['claudeApiKey', 'claudeApiBaseUrl', 'claudeApiModel', 'claudeSystemPrompt', 'claudeApiTemperature', 'claudeApiMaxToken'],
-  gemini: ['geminiKey', 'geminiBaseUrl', 'geminiModel', 'geminiPrompt', 'gemini_temperature', 'geminiThinkingLevel', 'geminiMaxOutputTokens', 'geminiEnableGoogleSearch', 'geminiEnableCodeExecution', 'geminiReplyChannelMode']
+  claude: ['claudeApiKey', 'claudeApiBaseUrl', 'claudeApiModel', 'claudeSystemPrompt', 'claudeApiTemperature', 'claudeApiMaxToken', 'claudeMaxModelTokens'],
+  gemini: ['geminiKey', 'geminiBaseUrl', 'geminiModel', 'geminiPrompt', 'gemini_temperature', 'geminiThinkingLevel', 'geminiMaxOutputTokens', 'geminiMaxModelTokens', 'geminiEnableGoogleSearch', 'geminiEnableCodeExecution', 'geminiReplyChannelMode']
+}
+const DEFAULT_MAX_MODEL_TOKENS = 128000
+const MIN_MAX_MODEL_TOKENS = 1024
+function normalizeMaxModelTokens(value) {
+  if (value === null || value === '' || typeof value === 'boolean' || typeof value === 'object') return DEFAULT_MAX_MODEL_TOKENS
+  const n = Number(value)
+  return Number.isFinite(n) && n >= MIN_MAX_MODEL_TOKENS ? n : DEFAULT_MAX_MODEL_TOKENS
 }
 const GEMINI_REPLY_CHANNEL_MODES = new Set(['off', 'meow', 'neutral'])
 const GEMINI_REPLY_CHANNEL_STYLES = new Set(['meow', 'neutral'])
@@ -34,6 +41,24 @@ export const emptyProviders = () => ({ api: [], responses: [], claude: [], gemin
  */
 export const PROVIDER_NOTE_FIELDS = ['note']
 
+/**
+ * 「提供商账号绑定」字段清洗：用于 `providerInputControls` 规则清洗与存量旧字段迁移清洗，
+ * 统一转字符串、trim、过滤空串并去重，不参与 connectionVersion 哈希计算。
+ */
+function normalizeBindBotIds(value) {
+  const list = Array.isArray(value)
+    ? value
+    : (typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value)))
+      ? String(value).split(/[,，;；|\s]/)
+      : []
+  return [...new Set(
+    list
+      .filter(item => typeof item === 'string' || (typeof item === 'number' && Number.isFinite(item)))
+      .map(item => String(item).trim())
+      .filter(Boolean)
+  )]
+}
+
 export function listProviders(config) {
   return Object.keys(PROVIDER_FIELDS).flatMap(type => (config.modelProviders?.[type] || []).map(row => ({ ...row, type })))
 }
@@ -50,8 +75,70 @@ export function connectionVersion(row) {
   return createHash('sha256').update(JSON.stringify([row.type, row[URL_FIELDS[row.type]], row[KEY_FIELDS[row.type]], row[MODEL_FIELDS[row.type]]])).digest('hex').slice(0, 16)
 }
 
-export function normalizeProviders(config, defaults) {
+function normalizeProviderInputControls(config, legacyControls, previousConfig = null) {
+  // 合并迁移至 providerInputControls：已有该 providerId 规则时以新表为准，不覆盖
+  const existingProviderIds = new Set(
+    config.providerInputControls
+      .filter(rule => rule && typeof rule === 'object')
+      .map(rule => String(rule.providerId ?? '').trim())
+      .filter(Boolean)
+  )
+  const mergedControls = [...config.providerInputControls]
+  for (const legacyRule of legacyControls) {
+    if (!existingProviderIds.has(legacyRule.providerId)) {
+      mergedControls.push(legacyRule)
+      existingProviderIds.add(legacyRule.providerId)
+    }
+  }
+
+  // 第 1 步：校验规则结构、providerId 非空且指向当前存在的提供商条目
+  const resolved = mergedControls.map(rule => {
+    if (!rule || typeof rule !== 'object') throw new Error('输入控制与 Bot 路由规则格式错误')
+    const providerId = String(rule.providerId ?? '').trim()
+    if (!providerId) throw new Error('输入控制与 Bot 路由规则必须选择模型提供商')
+    const target = findProvider(config, providerId)
+    if (!target) {
+      const prev = previousConfig ? findProvider(previousConfig, providerId) : null
+      const refName = prev ? providerLabel(prev) : providerId
+      throw new Error(`输入控制与 Bot 路由引用的模型提供商（${refName}）不存在，请先改选再删除`)
+    }
+    return { rule, providerId, target, currentLabel: providerLabel(target) }
+  })
+
+  // 第 2 步：校验 providerId 在 providerInputControls 内唯一
+  const seenProviders = new Set()
+  for (const { providerId, currentLabel } of resolved) {
+    if (seenProviders.has(providerId)) {
+      throw new Error(`模型提供商 ${currentLabel} 不能重复配置多条输入控制规则`)
+    }
+    seenProviders.add(providerId)
+  }
+
+  // 第 3 步：清洗去重 bindBotIds 并校验同一 Bot 账号跨规则最多绑定一次
+  const boundBots = new Map()
+  return resolved.map(({ rule, providerId, currentLabel }) => {
+    const bindBotIds = normalizeBindBotIds(rule.bindBotIds)
+    for (const botId of bindBotIds) {
+      const existing = boundBots.get(botId)
+      if (existing) {
+        throw new Error(`Bot 账号 ${botId} 不能同时绑定到多个模型提供商：${existing} 与 ${currentLabel}`)
+      }
+      boundBots.set(botId, currentLabel)
+    }
+    return {
+      providerId,
+      bindBotIds,
+      enableContextInjection: rule.enableContextInjection !== false,
+      enableMcp: rule.enableMcp !== false
+    }
+  })
+}
+
+export function normalizeProviders(config, defaults, previousConfig = null) {
+  if (config.providerInputControls === undefined) config.providerInputControls = []
+  if (!Array.isArray(config.providerInputControls)) throw new Error('输入控制与 Bot 路由配置必须是表单数组')
   const ids = new Set()
+  const legacyControls = []
   for (const type of Object.keys(PROVIDER_FIELDS)) {
     const rows = config.modelProviders?.[type]
     if (!Array.isArray(rows)) throw new Error(`${PROVIDER_LABELS[type]} 配置必须是表单数组`)
@@ -69,15 +156,32 @@ export function normalizeProviders(config, defaults) {
       // 缺省写成空串而不是留着 undefined：undefined 会在 JSON.stringify 时整个键消失，
       // 同一条目于是有时带 note 有时不带，往返比较和 Object.hasOwn 判断都会不一致。
       for (const field of PROVIDER_NOTE_FIELDS) row[field] = String(input[field] ?? '').trim()
+      // 存量旧字段仅在存在真实非默认控制值时收集迁移，归一化后的提供商条目彻底剥离这三项控制字段
+      const legacyBindBotIds = normalizeBindBotIds(input.bindBotIds)
+      const legacyContextOff = input.enableContextInjection === false
+      const legacyMcpOff = type === 'gemini' && input.geminiEnableMcp === false
+      if (legacyBindBotIds.length > 0 || legacyContextOff || legacyMcpOff) {
+        legacyControls.push({
+          providerId: row.id,
+          bindBotIds: legacyBindBotIds,
+          enableContextInjection: !legacyContextOff,
+          enableMcp: !legacyMcpOff
+        })
+      }
       const model = MODEL_FIELDS[type]
       if (Array.isArray(row[model])) row[model] = row[model][0] || ''
       row[URL_FIELDS[type]] = String(row[URL_FIELDS[type]] ?? '').trim().replace(/\/+$/, '')
+      if (type === 'claude') {
+        row.claudeMaxModelTokens = normalizeMaxModelTokens(row.claudeMaxModelTokens)
+      }
       if (type === 'gemini') {
+        row.geminiMaxModelTokens = normalizeMaxModelTokens(row.geminiMaxModelTokens)
         row.geminiReplyChannelMode = normalizeGeminiReplyChannelMode(row.geminiReplyChannelMode)
       }
       return row
     })
   }
+  config.providerInputControls = normalizeProviderInputControls(config, legacyControls, previousConfig)
   const requireRef = (id, label, type) => {
     if (!id) return
     const row = findProvider(config, id)
@@ -143,6 +247,15 @@ export function migrateProviders(config, defaults, oldUse = 'api') {
   delete judge.model
   config.groupReply = judge
   if (config.sandboxSubAgentProvider && config.sandboxSubAgentProvider !== 'current') config.sandboxSubAgentProvider = aliases[config.sandboxSubAgentProvider] || config.sandboxSubAgentProvider
+  if (config.geminiEnableMcp === false) {
+    if (!Array.isArray(config.providerInputControls)) config.providerInputControls = []
+    config.providerInputControls.push({
+      providerId: aliases.gemini,
+      bindBotIds: [],
+      enableContextInjection: true,
+      enableMcp: false
+    })
+  }
   config.providerConfigVersion = 1
   return true
 }

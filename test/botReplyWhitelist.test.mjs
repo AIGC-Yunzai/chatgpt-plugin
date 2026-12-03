@@ -163,3 +163,73 @@ test('锅巴候选只列真正的账号：宿主与第三方插件写进 Bot 的
   // v3 下候选退化成 uin 那一个，已保存的账号按「未登录」补上
   assert.deepEqual(v3.map(o => o.value), ['12345678', '3654696278', '离线账号'])
 })
+
+test('锅巴 providerInputControls 暴露绑定 Bot 账号多选框，复用 Bot.uin 候选并回填离线绑定账号，移除保存后不再残留，冲突保存被拦截', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'provider-bind-guoba-'))
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
+  const file = path.join(cwd, 'plugins/chatgpt-plugin/config/config.json')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify({
+    providerConfigVersion: 1,
+    botReplyWhitelist: ['白名单离线号'],
+    modelProviders: {
+      api: [{ id: 'a1', name: 'Chat默认', apiKey: 'k1', model: 'gpt-4o' }],
+      responses: [{ id: 'r1', name: 'Resp默认', responsesApiKey: 'k2', responsesModel: 'o3' }],
+      claude: [{ id: 'c1', name: 'Claude默认', claudeApiKey: 'k3', claudeApiModel: 'claude-3-7-sonnet' }],
+      gemini: [{ id: 'g1', name: 'Gemini默认', geminiKey: 'k4', geminiModel: 'gemini-2.5-pro' }]
+    },
+    providerInputControls: [
+      { providerId: 'a1', bindBotIds: ['3654696278'], enableContextInjection: true, enableMcp: true },
+      { providerId: 'r1', bindBotIds: ['绑定离线号'], enableContextInjection: true, enableMcp: true }
+    ],
+    defaultProviderId: 'a1'
+  }))
+
+  const url = relative => JSON.stringify(new URL(relative, import.meta.url).href)
+  const output = execFileSync(process.execPath,
+    ['--experimental-test-module-mocks', '--input-type=module', '-e', [
+      "import { mock } from 'node:test'",
+      'globalThis.logger = { mark() {}, debug() {}, info() {}, warn() {}, error() {} }',
+      'globalThis.redis = { get: async () => null }',
+      'mock.module(' + url('../utils/tts.js') + ', { namedExports: { speakers: [], vits_emotion_map: [] } })',
+      'mock.module(' + url('../utils/tts/microsoft-azure.js') + ', { namedExports: { supportConfigurations: [] } })',
+      "const uin = Object.assign(['3654696278', 'web_adapter'], { toJSON() { return '3654696278' } })",
+      "globalThis.Bot = { uin, bots: { '3654696278': { info: { nickname: '小派蒙' }, adapter: { name: 'OneBotv11' } }, web_adapter: { adapter: { name: 'Web' } }, url: 'http://localhost:2536', _events: {}, xiaofei_plugin: {} } }",
+      'const { supportGuoba } = await import(' + url('../guoba.support.js') + ')',
+      'const guoba = supportGuoba().configInfo',
+      'const Result = { ok: (r, message) => ({ ok: true, message }), error: message => ({ ok: false, message }) }',
+      "const controlForm = guoba.schemas.find(s => s.field === 'providerInputControls')",
+      "const bindField = controlForm?.componentProps?.schemas?.find(s => s.field === 'bindBotIds') || null",
+      'const current = await guoba.getConfigData()',
+      'const conflictControls = structuredClone(current.providerInputControls)',
+      "conflictControls.push({ providerId: 'g1', bindBotIds: ['3654696278'], enableContextInjection: true, enableMcp: true })",
+      'const conflictRes = await guoba.setConfigData({ providerInputControls: conflictControls }, { Result })',
+      // 移除离线账号绑定并保存，确认后续候选不再残留该离线账号
+      "const okControls = [{ providerId: 'a1', bindBotIds: ['3654696278'], enableContextInjection: true, enableMcp: true }, { providerId: 'g1', bindBotIds: ['web_adapter'], enableContextInjection: true, enableMcp: true }]",
+      'const okRes = await guoba.setConfigData({ providerInputControls: okControls }, { Result })',
+      'const after = await guoba.getConfigData()',
+      "const refreshedBindField = supportGuoba().configInfo.schemas.find(s => s.field === 'providerInputControls')?.componentProps?.schemas?.find(s => s.field === 'bindBotIds') || null",
+      'process.stdout.write(JSON.stringify({ bindField, conflictRes, okRes, afterControls: after.providerInputControls, refreshedOptions: refreshedBindField?.componentProps?.options || [] }))',
+      'process.exit(0)'
+    ].join('\n')], { cwd, encoding: 'utf8', timeout: 15000 })
+
+  const { bindField, conflictRes, okRes, afterControls, refreshedOptions } = JSON.parse(output)
+  const expectedOptions = [
+    { label: '3654696278（小派蒙｜OneBotv11）', value: '3654696278' },
+    { label: 'web_adapter（Web）', value: 'web_adapter' },
+    { label: '白名单离线号（当前未登录）', value: '白名单离线号' },
+    { label: '绑定离线号（当前未登录）', value: '绑定离线号' }
+  ]
+  assert.ok(bindField, 'providerInputControls 应暴露 bindBotIds 字段')
+  assert.equal(bindField.component, 'Select')
+  assert.equal(bindField.componentProps?.mode, 'tags')
+  assert.deepEqual(bindField.componentProps?.options, expectedOptions)
+  assert.equal(conflictRes.ok, false)
+  assert.match(conflictRes.message, /3654696278/)
+  assert.equal(okRes.ok, true)
+  assert.deepEqual(afterControls, [
+    { providerId: 'a1', bindBotIds: ['3654696278'], enableContextInjection: true, enableMcp: true },
+    { providerId: 'g1', bindBotIds: ['web_adapter'], enableContextInjection: true, enableMcp: true }
+  ])
+  assert.equal(refreshedOptions.some(o => o.value === '绑定离线号'), false, '移除并保存后离线绑定账号不应再残留于候选')
+})

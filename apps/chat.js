@@ -1,4 +1,4 @@
-import { resolveProvider, providerConfig, providerConversationKey } from '../utils/providers.js'
+import { resolveProvider, resolveProviderForEvent, providerConfig, providerConversationKey } from '../utils/providers.js'
 import { connectionVersion, findProvider } from '../utils/providerProfiles.js'
 import { trimConversation } from '../utils/providerFallback.js'
 import plugin from '../../../lib/plugins/plugin.js'
@@ -205,7 +205,7 @@ export class chatgpt extends plugin {
   async getConversations(e) {
     // todo 根据use返回不同的对话列表
     let keys = []
-    for await (const key of redis.scanIterator({ MATCH: `CHATGPT:CONVERSATIONS_V2:${resolveProvider().id}:*` })) keys.push(key)
+    for await (const key of redis.scanIterator({ MATCH: `CHATGPT:CONVERSATIONS_V2:${resolveProviderForEvent(e).id}:*` })) keys.push(key)
     if (!keys || keys.length === 0) {
       await this.reply('当前没有人正在与机器人对话', true)
     } else {
@@ -237,7 +237,7 @@ export class chatgpt extends plugin {
   }
 
   async getClearContextMode(e) {
-    return Config.defaultProviderId
+    return resolveProviderForEvent(e).id
   }
 
   getClearContextScope(e, use) {
@@ -245,7 +245,7 @@ export class chatgpt extends plugin {
   }
 
   getClearContextConversationKey(e, use) {
-    return providerConversationKey(resolveProvider(), this.getClearContextScope(e, use))
+    return providerConversationKey(use ? resolveProvider(use) : resolveProviderForEvent(e), this.getClearContextScope(e, use))
   }
 
   getClearContextMessageSuffix(use) {
@@ -493,6 +493,7 @@ export class chatgpt extends plugin {
     conversation.messages = messages.slice(0, Math.max(0, messages.length - deleted))
     delete conversation.previousResponseId
     delete conversation.parentMessageId
+    this.applyClearContextMeta(conversation, Math.ceil(deleted / 2))
     await redis.set(key, JSON.stringify(conversation), Config.conversationPreserveTime > 0 ? { EX: Config.conversationPreserveTime } : {})
     await this.reply(`已清除当前会话最近 ${Math.ceil(deleted / 2)} 条对话`, true)
     return true
@@ -853,7 +854,7 @@ export class chatgpt extends plugin {
   async abstractChat(e, prompt, use, forcePictureMode = false, { automatic = false, onAnswerRequest } = {}) {
     const providerSource = structuredClone(Config.getConfig())
     let profile
-    try { profile = resolveProvider(providerSource.defaultProviderId, providerSource) } catch (err) { await this.reply(err.message, true); return false }
+    try { profile = resolveProviderForEvent(e, providerSource) } catch (err) { await this.reply(err.message, true); return false }
     const config = providerConfig(profile, providerSource)
     const profileVersion = connectionVersion(profile)
     use = profile.type
@@ -1514,7 +1515,7 @@ export class chatgpt extends plugin {
         // 先完成正文发送；后续语音/图片模式继续工作，但不再重复发送正文。
         let fullText = await convertFacesAndCQCode(response, config.enableRobotAt, config.isProcessCQAtCode, config.removeCQCodeFocus, e)
         if (handler.has('chatgpt.markdown.convert')) {
-          fullText = await handler.call('chatgpt.markdown.convert', this.e, { content: fullText, use, prompt })
+          fullText = await handler.call('chatgpt.markdown.convert', this.e, { content: fullText, use, providerId: profile.id, prompt })
         }
         if (config.auto_makeForwardMsg && response.length > config.auto_makeForwardMsg) {
           await this.reply(await makeForwardMsg(e, splitString_Enter(fullText, config.auto_makeForwardMsg), '完整回复'))
@@ -1571,6 +1572,7 @@ export class chatgpt extends plugin {
             responseText = await handler.call('chatgpt.markdown.convert', this.e, {
               content: responseText,
               use,
+              providerId: profile.id,
               prompt
             })
           }
@@ -1643,6 +1645,7 @@ export class chatgpt extends plugin {
           responseText = await handler.call('chatgpt.markdown.convert', this.e, {
             content: responseText,
             use,
+            providerId: profile.id,
             prompt
           })
         }
@@ -1650,9 +1653,13 @@ export class chatgpt extends plugin {
         if (quotemessage.length > 0) {
           this.reply(await makeForwardMsg(this.e, quotemessage.map(msg => `${msg.text} - ${msg.url}`)))
         }
-        if (chatMessage?.conversation && config.enableSuggestedResponses && !chatMessage.suggestedResponses && config.apiKey) {
+        if (config.enableSuggestedResponses && !chatMessage.suggestedResponses) {
           try {
-            chatMessage.suggestedResponses = await generateSuggestedResponse(chatMessage.conversation)
+            const suggestedSource = chatMessage?.conversation || [
+              { role: 'user', content: prompt },
+              { role: 'assistant', content: response }
+            ]
+            chatMessage.suggestedResponses = await generateSuggestedResponse(suggestedSource, profile.id)
           } catch (err) {
             logger.info('生成建议回复失败', err)
           }
@@ -1813,13 +1820,11 @@ export class chatgpt extends plugin {
   }
 
   async getAllConversations(e) {
-    const use = Config.defaultProviderId
     return await this.getConversations(e)
   }
 
   async joinConversation(e) {
-    let ats = e.message.filter(m => m.type === 'at')
-    let use = Config.defaultProviderId
+    let ats = (e.message || []).filter(m => m.type === 'at' && String(m.qq) !== String(getUin(e)))
     if (ats.length === 0) {
       await this.reply('指令错误，使用本指令时请同时@某人', true)
       return false
@@ -1827,8 +1832,12 @@ export class chatgpt extends plugin {
       let at = ats[0]
       let qq = at.qq
       let atUser = _.trimStart(at.text, '@') || _.trimStart(at.name, '@')
-      const conversationKey = providerConversationKey(resolveProvider(), '')
+      const conversationKey = providerConversationKey(resolveProviderForEvent(e), '')
       let target = await redis.get(conversationKey + qq)
+      if (!target) {
+        await this.reply(`${atUser || qq} 当前没有可加入的对话`, true)
+        return false
+      }
       await redis.set(conversationKey + e.sender.user_id, target)
       await this.reply(`加入${atUser}的对话成功`)
     }

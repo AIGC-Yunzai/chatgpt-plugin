@@ -12,7 +12,7 @@ import { RECALL_MODE_ALL } from './utils/memory/recallMode.js'
 import lodash from "lodash";
 
 /**
- * 「Bot 响应白名单」的候选账号：以宿主的登录账号表 Bot.uin 为准。
+ * 「Bot 响应白名单」与「提供商账号绑定」的账号候选：以宿主的登录账号表 Bot.uin 为准。
  *
  * 不遍历 Bot.bots 的键：Bot 是 new Proxy(this.bots, { get })，只拦了读，没有 set 陷阱，
  * 谁往 Bot 上写属性都会落进 bots——宿主 serverLoad 的 url、EventEmitter 的
@@ -20,9 +20,9 @@ import lodash from "lodash";
  * 取舍与替代方案见 docs/adr/0014-bot-account-candidates-from-uin.md。
  *
  * 已保存但当前不在线的账号也补进候选——否则面板可能把它当脏值丢掉，
- * 而「先配好白名单再上号」是很常见的顺序。
+ * 而「先配好白名单/绑定再上号」是很常见的顺序。
  */
-function botAccountOptions() {
+function botAccountOptions(source = Config.getConfig()) {
   const options = []
   const listed = new Set()
   const add = (value, label) => {
@@ -46,10 +46,16 @@ function botAccountOptions() {
     add(id, suffix ? `${id}（${suffix}）` : id)
   }
 
-  const saved = Array.isArray(Config.botReplyWhitelist) ? Config.botReplyWhitelist : []
-  for (const item of saved) {
-    const id = String(item ?? '').trim()
-    if (id) add(id, `${id}（当前未登录）`)
+  const addOffline = list => {
+    if (!Array.isArray(list)) return
+    for (const item of list) {
+      const id = String(item ?? '').trim()
+      if (id) add(id, `${id}（当前未登录）`)
+    }
+  }
+  addOffline(source?.botReplyWhitelist)
+  if (Array.isArray(source?.providerInputControls)) {
+    for (const rule of source.providerInputControls) addOffline(rule?.bindBotIds)
   }
   return options
 }
@@ -81,7 +87,9 @@ function formatImportSummary(summary) {
 // 支持锅巴
 export function supportGuoba() {
   const roleOptions = avatarOptions()
-  const providers = listProviders(Config.getConfig())
+  const rawConfig = Config.getConfig()
+  const providers = listProviders(rawConfig)
+  const accountOptions = botAccountOptions(rawConfig)
   const providerOptions = providers.map(row => ({ label: providerLabel(row), value: row.id }))
   const geminiProviderOptions = providers.filter(row => row.type === 'gemini').map(row => ({ label: providerLabel(row), value: row.id }))
   const result = {
@@ -122,7 +130,7 @@ export function supportGuoba() {
           component: 'Select',
           componentProps: {
             mode: 'tags',
-            options: botAccountOptions()
+            options: [...accountOptions]
           }
         },
         {
@@ -281,7 +289,7 @@ export function supportGuoba() {
           field: 'chatgptBlockCount',
           label: '对话历史记录条数',
           helpMessage: '单位：条',
-          bottomHelpMessage: '限制历史记录最大条数，必须是偶数，用户+AI回复 为2条；设置为0则由 token 控制；目前仅支持 API、Gemini',
+          bottomHelpMessage: '限制历史记录最大条数，必须是偶数（用户+AI回复为2条）；设置为0表示不按条数截断（仍会按当前模型条目的总上下文与回复上限自动做 25% 水位线分批裁剪，Chat API 另在发包前按估算 token 保护）',
           component: 'InputNumber',
           componentProps: {
             min: 0,
@@ -448,6 +456,52 @@ export function supportGuoba() {
           component: 'Select',
           componentProps: {
             options: [{ label: '不启用', value: '' }, ...providerOptions]
+          }
+        },
+        {
+          field: 'providerInputControls',
+          label: '输入控制与 Bot 路由',
+          bottomHelpMessage: '按具体模型提供商条目统一配置 Bot 账号路由、上下文注入开关与 MCP 开关（未建规则的条目默认不绑定特定 Bot，上下文注入与 MCP 均跟随全局开关）。新增或改名模型提供商后请先保存并刷新页面，再在此处选择。',
+          component: 'GSubForm',
+          componentProps: {
+            multiple: true,
+            schemas: [
+              {
+                field: 'providerId',
+                label: '模型提供商',
+                required: true,
+                bottomHelpMessage: '选择要配置输入控制与路由的具体模型条目（同一条目只能配置一条规则）。',
+                component: 'Select',
+                componentProps: {
+                  options: providerOptions
+                }
+              },
+              {
+                field: 'bindBotIds',
+                label: '绑定 Bot 账号',
+                defaultValue: [],
+                bottomHelpMessage: '勾选后，来自这些 Bot 账号的消息将优先使用所选提供商；未绑定的账号回落默认提供商。同一账号不能同时绑定到多条规则。',
+                component: 'Select',
+                componentProps: {
+                  mode: 'tags',
+                  options: [...accountOptions]
+                }
+              },
+              {
+                field: 'enableContextInjection',
+                label: '启用上下文注入',
+                defaultValue: true,
+                bottomHelpMessage: '控制该条目在主对话中是否执行上下文注入（需同时开启全局「智能模式 → 启用上下文注入」才生效）。关闭后跳过全部 hookServers 拉取与注入；修改后即时生效无需重启。',
+                component: 'Switch'
+              },
+              {
+                field: 'enableMcp',
+                label: '启用 MCP',
+                defaultValue: true,
+                bottomHelpMessage: '控制该条目在主对话中是否挂载已连接的 MCP 工具（4 种接口均生效，需同时开启全局「MCP → 通用 MCP 协议」与「智能模式」才生效）。关闭后仅不向模型暴露 MCP 工具；修改后即时生效无需重启。',
+                component: 'Switch'
+              }
+            ]
           }
         },
         {
@@ -759,6 +813,16 @@ export function supportGuoba() {
                 label: 'claude 最大回复token数',
                 component: 'InputNumber'
               },
+              {
+                field: 'claudeMaxModelTokens',
+                defaultValue: providerDefaults.claude.claudeMaxModelTokens,
+                label: '模型总上下文Token数',
+                bottomHelpMessage: '模型支持的输入+回复总Token上限，默认 128000，可按模型官网能力调大（如 200000）。用于计算历史上下文裁剪预算。',
+                component: 'InputNumber',
+                componentProps: {
+                  min: 1024
+                }
+              },
             ]
           }
         },
@@ -841,6 +905,16 @@ export function supportGuoba() {
                 component: 'InputNumber'
               },
               {
+                field: 'geminiMaxModelTokens',
+                defaultValue: providerDefaults.gemini.geminiMaxModelTokens,
+                label: '模型总上下文Token数',
+                bottomHelpMessage: '模型支持的输入+回复总Token上限，默认 128000，需要超长历史配合前缀缓存时可按模型官网能力调大（如 1000000）。用于计算历史上下文裁剪预算。',
+                component: 'InputNumber',
+                componentProps: {
+                  min: 1024
+                }
+              },
+              {
                 field: 'geminiReplyChannelMode',
                 defaultValue: providerDefaults.gemini.geminiReplyChannelMode,
                 label: '回复通道协议',
@@ -853,7 +927,7 @@ export function supportGuoba() {
                     { label: '中性通道（neutral）', value: 'neutral' }
                   ]
                 }
-              },
+              }
             ]
           }
         },
@@ -2996,6 +3070,7 @@ export function supportGuoba() {
         })
         configObj.groupReply = normalizeGroupReplyConfig(configObj.groupReply)
         configObj.avatarReply = normalizeAvatarReplyConfig(configObj.avatarReply)
+        configObj.providerInputControls = lodash.cloneDeep(Array.isArray(configObj.providerInputControls) ? configObj.providerInputControls : [])
         configObj.mcpServers = formatMcpServersForGuoba(configObj.mcpServers)
         // 粘贴导入框是瞬时 UI 字段：恒回空串，前端保存成功后重新拉配置回填，即完成「清空」
         configObj.entriesImport = ''
@@ -3058,6 +3133,9 @@ export function supportGuoba() {
               } catch (err) {
                 return Result.error(`上下文注入条目保存失败: ${err.message}`)
               }
+            }
+            if (keyPath === 'providerInputControls' && Array.isArray(value)) {
+              value = lodash.cloneDeep(value)
             }
             // tags 下拉交回的就是数组，这里只做去空白与去重；空列表 = 不启用
             if (keyPath === 'botReplyWhitelist') {

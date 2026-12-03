@@ -1,5 +1,14 @@
 import { Config } from './config.js'
+import { eventBotId } from './botReplyWhitelist.js'
 import { findProvider, MODEL_FIELDS, PROVIDER_FIELDS, connectionVersion } from './providerProfiles.js'
+
+function findInputControl(source, providerId) {
+  const targetId = String(providerId ?? '').trim()
+  if (!targetId || !Array.isArray(source?.providerInputControls)) return null
+  return source.providerInputControls.find(rule =>
+    rule && typeof rule === 'object' && String(rule.providerId ?? '').trim() === targetId
+  ) || null
+}
 
 export function resolveProvider(id = Config.defaultProviderId, source = Config.getConfig()) {
   const reference = id === 'current' ? source.defaultProviderId : id
@@ -8,11 +17,40 @@ export function resolveProvider(id = Config.defaultProviderId, source = Config.g
   return structuredClone(row)
 }
 
+/**
+ * 按事件来源解析命中的模型提供商：
+ * 1. 已在请求链路上确定的 e.modelProviderId（若已被删除则安全降级）；
+ * 2. 按 eventBotId(e) 匹配 providerInputControls 中配置的提供商账号绑定规则；
+ * 3. 未命中或事件无账号标识时回落全局 defaultProviderId。
+ */
+export function resolveProviderForEvent(e, source = Config.getConfig()) {
+  if (e?.modelProviderId) {
+    const explicit = findProvider(source, e.modelProviderId)
+    if (explicit) return structuredClone(explicit)
+  }
+  const botId = eventBotId(e)
+  if (botId && Array.isArray(source?.providerInputControls)) {
+    const matchedRule = source.providerInputControls.find(rule =>
+      Array.isArray(rule?.bindBotIds) && rule.bindBotIds.some(id => String(id ?? '').trim() === botId)
+    )
+    if (matchedRule?.providerId) {
+      const bound = findProvider(source, matchedRule.providerId)
+      if (bound) return structuredClone(bound)
+    }
+  }
+  return resolveProvider(source.defaultProviderId, source)
+}
+
 /** 请求独占的配置视图；不从其他条目补取连接或模型参数。 */
 export function providerConfig(row, source = Config.getConfig()) {
   const config = { ...structuredClone(source), ...structuredClone(row) }
+  const control = findInputControl(source, row?.id)
+  // 显式投影条目级开关，严禁直接展开 rule 覆盖顶层全局 enableMcp
+  config.enableContextInjection = control?.enableContextInjection !== false
+  config.providerEnableMcp = control?.enableMcp !== false
+  const parseGeminiKeys = () => String(config.geminiKey || '').split(/[,，;]/).map(key => key.trim()).filter(Boolean)
   Object.defineProperty(config, 'getGeminiKey', { get() {
-    const keys = String(config.geminiKey || '').split(/[,，;]/).map(key => key.trim()).filter(Boolean)
+    const keys = parseGeminiKeys()
     return keys[Math.floor(Math.random() * keys.length)] || ''
   } })
   return config

@@ -1,9 +1,20 @@
 import plugin from '../../../lib/plugins/plugin.js';
 import { Config } from '../utils/config.js'
+import { resolveProviderForEvent } from '../utils/providers.js'
 import { chatgpt } from './chat.js';
 import { getUserData } from '../utils/common.js';
 import { matchCron } from '../utils/cronMatcher.js';
 import { cleanupExpiredLocalSandboxSessions } from '../utils/localSandbox.js';
+
+function resolveScheduledTaskProviderId(mockE) {
+    try {
+        return resolveProviderForEvent(mockE).id
+    } catch (err) {
+        // 单条任务解析失败时记录告警并交由 abstractChat 统一报错提示，不中断后续定时/循环任务
+        logger.warn('[ChatGPT] 定时任务解析绑定提供商失败，交由聊天入口处理', err)
+        return undefined
+    }
+}
 
 export class ScheduleTaskPlugin extends plugin {
     constructor(e) {
@@ -133,7 +144,7 @@ export class ScheduleTaskPlugin extends plugin {
                 continue;
             }
             const userData = await getUserData(mockE.user_id)
-            const use = Config.defaultProviderId
+            const use = resolveScheduledTaskProviderId(mockE)
 
             // 关闭私聊通道后不回复
             if (!mockE.isMaster && mockE.isPrivate && !Config.enablePrivateChat) {
@@ -204,7 +215,7 @@ export class ScheduleTaskPlugin extends plugin {
                 continue;
             }
             const userData = await getUserData(mockE.user_id)
-            const use = Config.defaultProviderId
+            const use = resolveScheduledTaskProviderId(mockE)
 
             if (!mockE.isMaster && mockE.isPrivate && !Config.enablePrivateChat) continue;
             if (!(await chatgptTask.canGPT_blackAndWhitelist(mockE))) continue;

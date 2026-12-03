@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { connectionVersion, PROVIDER_FIELDS } from '../utils/providerProfiles.js'
 
 const url = new URL('../utils/config.js', import.meta.url).href
 
@@ -303,4 +304,385 @@ test('锅巴 Gemini 子表单只暴露单个回复通道三态下拉，不加全
 
   const reloaded = g.run()
   assert.deepEqual(reloaded.displayed.modelProviders.gemini, saved.displayed.modelProviders.gemini)
+})
+
+test('输入控制与 Bot 路由表：旧配置（含 v0）自动无损迁移、空白 bindBotIds 不生成规则、防复活落盘且不影响连接版本', t => {
+  for (const type of Object.keys(PROVIDER_FIELDS)) {
+    assert.equal(PROVIDER_FIELDS[type].includes('bindBotIds'), false, `${type} 的 PROVIDER_FIELDS 不应包含 bindBotIds`)
+    assert.equal(PROVIDER_FIELDS[type].includes('enableContextInjection'), false, `${type} 的 PROVIDER_FIELDS 不应包含 enableContextInjection`)
+    assert.equal(PROVIDER_FIELDS[type].includes('geminiEnableMcp'), false, `${type} 的 PROVIDER_FIELDS 不应包含 geminiEnableMcp`)
+  }
+
+  // 1) v0 -> v1 迁移：旧顶层 geminiEnableMcp: false 不应断链丢失，应迁入 providerInputControls
+  const v0Off = fixture(t, { geminiKey: 'k0', geminiModel: 'main', geminiEnableMcp: false }).run()
+  assert.equal(v0Off.geminiEnableMcp, undefined)
+  assert.equal(Object.hasOwn(v0Off.modelProviders.gemini[0], 'geminiEnableMcp'), false)
+  assert.deepEqual(v0Off.providerInputControls, [{
+    providerId: v0Off.modelProviders.gemini[0].id,
+    bindBotIds: [],
+    enableContextInjection: true,
+    enableMcp: false
+  }])
+
+  // v0 未关闭 geminiEnableMcp 时不生成多余规则
+  const v0Default = fixture(t, { geminiKey: 'k0', geminiModel: 'main' }).run()
+  assert.deepEqual(v0Default.providerInputControls, [])
+
+  // 2) v1 存量旧字段自动迁移至 providerInputControls，空白 bindBotIds / 非布尔不生成无意义规则，已有新表规则不被覆盖
+  const initial = {
+    providerConfigVersion: 1,
+    modelProviders: {
+      api: [
+        { id: 'a-bind', name: 'Chat绑定', apiKey: 'k1', model: 'gpt-4o', bindBotIds: [' 1001 ', 1001, '', NaN, Infinity, { bad: 1 }, 'web_a'] },
+        { id: 'a-blank', name: 'Chat空白', apiKey: 'k1b', model: 'gpt-4o-mini', bindBotIds: ['  ', ''], enableContextInjection: 'false' }
+      ],
+      responses: [
+        { id: 'r-ctx', name: 'Resp关注入', responsesApiKey: 'k2', responsesModel: 'o3', bindBotIds: '2001, 2002；2001', enableContextInjection: false }
+      ],
+      claude: [
+        { id: 'c-clean', name: 'Claude默认', claudeApiKey: 'k3', claudeApiModel: 'claude-3-7-sonnet' }
+      ],
+      gemini: [
+        { id: 'g-mcp-off', name: 'Gemini关MCP', geminiKey: 'k4', geminiModel: 'gemini-2.5-pro', geminiEnableMcp: false },
+        { id: 'g-str-false', name: 'Gemini字符串布尔', geminiKey: 'k5', geminiModel: 'gemini-2.5-flash', geminiEnableMcp: 'false', enableContextInjection: null }
+      ]
+    },
+    defaultProviderId: 'a-bind'
+  }
+  const f = fixture(t, initial)
+  const loaded = f.run(`
+    assert.equal(Config.bindBotIds, undefined)
+    assert.equal(Config.enableContextInjection, undefined)
+    assert.equal(Config.geminiEnableMcp, undefined)
+  `)
+  // 4 类条目彻底剥离旧三字段
+  for (const type of ['api', 'responses', 'claude', 'gemini']) {
+    for (const row of loaded.modelProviders[type]) {
+      assert.equal(Object.hasOwn(row, 'bindBotIds'), false)
+      assert.equal(Object.hasOwn(row, 'enableContextInjection'), false)
+      assert.equal(Object.hasOwn(row, 'geminiEnableMcp'), false)
+    }
+  }
+  assert.deepEqual(loaded.providerInputControls, [
+    { providerId: 'a-bind', bindBotIds: ['1001', 'web_a'], enableContextInjection: true, enableMcp: true },
+    { providerId: 'r-ctx', bindBotIds: ['2001', '2002'], enableContextInjection: false, enableMcp: true },
+    { providerId: 'g-mcp-off', bindBotIds: [], enableContextInjection: true, enableMcp: false }
+  ])
+  // 重载幂等
+  assert.deepEqual(f.run(), loaded)
+
+  // 3) 防复活回归：清空 providerInputControls 并保存后，磁盘 modelProviders 已剥离旧三字段，重载不再复活
+  const apiVersionBefore = connectionVersion({ ...loaded.modelProviders.api[0], type: 'api' })
+  const cleared = f.run(`
+    const candidate = structuredClone(Config.getConfig())
+    candidate.providerInputControls = []
+    Config.commit(candidate)
+  `)
+  assert.deepEqual(cleared.providerInputControls, [])
+  assert.equal(connectionVersion({ ...cleared.modelProviders.api[0], type: 'api' }), apiVersionBefore)
+  const onDisk = JSON.parse(fs.readFileSync(f.file, 'utf8'))
+  for (const type of ['api', 'responses', 'claude', 'gemini']) {
+    for (const row of onDisk.modelProviders[type]) {
+      assert.equal(Object.hasOwn(row, 'bindBotIds'), false)
+      assert.equal(Object.hasOwn(row, 'enableContextInjection'), false)
+      assert.equal(Object.hasOwn(row, 'geminiEnableMcp'), false)
+    }
+  }
+  const reloadedAfterClear = f.run()
+  assert.deepEqual(reloadedAfterClear.providerInputControls, [])
+
+  // 4) 已有新表规则时以新表为准、不被条目上残留的旧字段覆盖
+  const withExistingRule = fixture(t, {
+    providerConfigVersion: 1,
+    modelProviders: {
+      api: [{ id: 'a1', name: 'Chat默认', apiKey: 'k1', model: 'gpt-4o', bindBotIds: ['old_bot'], enableContextInjection: false }],
+      responses: [],
+      claude: [],
+      gemini: []
+    },
+    providerInputControls: [
+      { providerId: 'a1', bindBotIds: ['new_bot'], enableContextInjection: true, enableMcp: false }
+    ],
+    defaultProviderId: 'a1'
+  }).run()
+  assert.deepEqual(withExistingRule.providerInputControls, [
+    { providerId: 'a1', bindBotIds: ['new_bot'], enableContextInjection: true, enableMcp: false }
+  ])
+})
+
+test('输入控制与 Bot 路由表校验：拦截非数组、悬空/待删除 providerId、重复 providerId 与跨规则重复 bindBotIds（含数字/字符串同值）', t => {
+  const initial = {
+    providerConfigVersion: 1,
+    modelProviders: {
+      api: [{ id: 'a1', name: 'Chat主线', apiKey: 'k1', model: 'gpt-4o' }],
+      responses: [{ id: 'r1', name: 'Resp专线', responsesApiKey: 'k2', responsesModel: 'o3' }],
+      claude: [{ id: 'c1', name: 'Claude线', claudeApiKey: 'k3', claudeApiModel: 'claude-3-7-sonnet' }],
+      gemini: [{ id: 'g1', name: 'Gemini线', geminiKey: 'k4', geminiModel: 'gemini-2.5-pro' }]
+    },
+    providerInputControls: [
+      { providerId: 'a1', bindBotIds: ['12345'], enableContextInjection: true, enableMcp: true }
+    ],
+    defaultProviderId: 'a1'
+  }
+  const f = fixture(t, initial)
+  const updated = f.run(`
+    const saved = structuredClone(Config.getConfig())
+
+    // 非数组拦截
+    const nonArr = structuredClone(saved)
+    nonArr.providerInputControls = 'bad'
+    assert.throws(() => Config.commit(nonArr), /数组/)
+
+    // 空 providerId 拦截
+    const emptyId = structuredClone(saved)
+    emptyId.providerInputControls.push({ providerId: '', bindBotIds: [] })
+    assert.throws(() => Config.commit(emptyId), /模型提供商/)
+
+    // 悬空 providerId 拦截
+    const missingId = structuredClone(saved)
+    missingId.providerInputControls.push({ providerId: 'not-exist', bindBotIds: [] })
+    assert.throws(() => Config.commit(missingId), /不存在/)
+
+    // 删除仍被 providerInputControls 引用的模型条目拦截，且报错指出对应条目名称
+    const delReferenced = structuredClone(saved)
+    delReferenced.providerInputControls = [{ providerId: 'r1', bindBotIds: ['9001'], enableContextInjection: true, enableMcp: true }]
+    delReferenced.modelProviders.responses = []
+    assert.throws(() => Config.commit(delReferenced), err => /Resp专线/.test(err.message) && /不存在/.test(err.message))
+
+    // 校验顺序：即使前两条规则存在 bindBotIds 冲突，后续规则的悬空 providerId 仍须优先拦截
+    const orderCheck = structuredClone(saved)
+    orderCheck.providerInputControls = [
+      { providerId: 'a1', bindBotIds: ['12345'] },
+      { providerId: 'c1', bindBotIds: ['12345'] },
+      { providerId: 'missing-later', bindBotIds: [] }
+    ]
+    assert.throws(() => Config.commit(orderCheck), /不存在/)
+
+    // 同一模型条目重复建规则拦截
+    const dupProvider = structuredClone(saved)
+    dupProvider.providerInputControls.push({ providerId: 'a1', bindBotIds: ['9999'], enableContextInjection: false, enableMcp: true })
+    assert.throws(() => Config.commit(dupProvider), /Chat主线/)
+
+    // 跨规则重复 bindBotIds（含数字 12345 与字符串 '12345' 同值）拦截，报错包含冲突账号与两个提供商标签
+    const dupBot = structuredClone(saved)
+    dupBot.providerInputControls.push({ providerId: 'c1', bindBotIds: [12345], enableContextInjection: true, enableMcp: true })
+    assert.throws(
+      () => Config.commit(dupBot),
+      err => /12345/.test(err.message) && /Chat主线/.test(err.message) && /Claude线/.test(err.message)
+    )
+    assert.deepEqual(Config.getConfig(), saved)
+
+    // 合法更新：转移账号并给 Claude 关 MCP
+    const valid = structuredClone(saved)
+    valid.providerInputControls = [
+      { providerId: 'a1', bindBotIds: ['web_a'], enableContextInjection: true, enableMcp: true },
+      { providerId: 'c1', bindBotIds: [12345], enableContextInjection: false, enableMcp: false }
+    ]
+    Config.commit(valid)
+  `)
+  assert.deepEqual(updated.providerInputControls, [
+    { providerId: 'a1', bindBotIds: ['web_a'], enableContextInjection: true, enableMcp: true },
+    { providerId: 'c1', bindBotIds: ['12345'], enableContextInjection: false, enableMcp: false }
+  ])
+  assert.deepEqual(f.run(), updated)
+})
+
+test('锅巴面板布局：对话通用设置暴露 providerInputControls，4 类提供商子表单移除旧三字段，保存清空防复活', t => {
+  const initial = {
+    providerConfigVersion: 1,
+    modelProviders: {
+      api: [{ id: 'a1', name: 'Chat默认', apiKey: 'k1', model: 'gpt-4o', bindBotIds: ['1001'] }],
+      responses: [{ id: 'r1', name: 'Resp默认', responsesApiKey: 'k2', responsesModel: 'o3' }],
+      claude: [{ id: 'c1', name: 'Claude默认', claudeApiKey: 'k3', claudeApiModel: 'claude-3-7-sonnet', enableContextInjection: false }],
+      gemini: [{ id: 'g1', name: 'Gemini默认', geminiKey: 'k4', geminiModel: 'gemini-2.5-pro', geminiEnableMcp: false }]
+    },
+    defaultProviderId: 'a1'
+  }
+  const g = runGuoba(t, initial)
+  const before = g.run(`
+    const controlForm = guoba.schemas.find(s => s.field === 'providerInputControls')
+    const subForms = Object.fromEntries(['api', 'responses', 'claude', 'gemini'].map(type => {
+      const form = guoba.schemas.find(s => s.field === 'modelProviders.' + type)
+      return [type, (form?.componentProps?.schemas || []).map(s => s.field)]
+    }))
+    return { controlForm, subForms }
+  `)
+
+  assert.equal(before.topFields.includes('geminiEnableMcp'), false)
+  assert.equal(before.topFields.includes('enableContextInjection'), false)
+  assert.equal(
+    before.topFields.indexOf('providerInputControls'),
+    before.topFields.indexOf('fallbackProviderId') + 1,
+    'providerInputControls 应紧跟 fallbackProviderId 之后'
+  )
+
+  const controlForm = before.returned.controlForm
+  assert.ok(controlForm)
+  assert.equal(controlForm.label, '输入控制与 Bot 路由')
+  assert.equal(controlForm.component, 'GSubForm')
+  assert.equal(controlForm.componentProps?.multiple, true)
+  assert.match(controlForm.bottomHelpMessage || '', /保存并刷新/)
+
+  const controlFields = controlForm.componentProps?.schemas || []
+  const providerIdField = controlFields.find(s => s.field === 'providerId')
+  const bindBotIdsField = controlFields.find(s => s.field === 'bindBotIds')
+  const ctxField = controlFields.find(s => s.field === 'enableContextInjection')
+  const mcpField = controlFields.find(s => s.field === 'enableMcp')
+  assert.equal(providerIdField?.component, 'Select')
+  assert.equal(providerIdField?.required, true)
+  assert.equal(providerIdField?.componentProps?.options?.length, 4)
+  assert.equal(bindBotIdsField?.component, 'Select')
+  assert.equal(bindBotIdsField?.componentProps?.mode, 'tags')
+  assert.equal(ctxField?.component, 'Switch')
+  assert.equal(ctxField?.defaultValue, true)
+  assert.equal(mcpField?.component, 'Switch')
+  assert.equal(mcpField?.defaultValue, true)
+
+  for (const type of ['api', 'responses', 'claude', 'gemini']) {
+    const fields = before.returned.subForms[type]
+    assert.equal(fields.includes('bindBotIds'), false, `modelProviders.${type} 不应再包含 bindBotIds`)
+    assert.equal(fields.includes('enableContextInjection'), false, `modelProviders.${type} 不应再包含 enableContextInjection`)
+    assert.equal(fields.includes('geminiEnableMcp'), false, `modelProviders.${type} 不应再包含 geminiEnableMcp`)
+  }
+
+  // 通过锅巴保存清空规则并重载，确认旧字段不会复活
+  const saved = g.run(`
+    return await guoba.setConfigData({ providerInputControls: [] }, { Result })
+  `)
+  assert.equal(saved.returned.ok, true)
+  assert.deepEqual(saved.displayed.providerInputControls, [])
+  assert.deepEqual(g.run().displayed.providerInputControls, [])
+})
+
+test('Claude 与 Gemini 总上下文 Token 数默认 128000、非法值回落且不影响连接版本；锅巴移除 enableHistoryBudgetTrim 且旧配置残留不报错', t => {
+  assert.equal(PROVIDER_FIELDS.claude.includes('claudeMaxModelTokens'), true)
+  assert.equal(PROVIDER_FIELDS.gemini.includes('geminiMaxModelTokens'), true)
+
+  const initial = {
+    providerConfigVersion: 1,
+    enableHistoryBudgetTrim: false,
+    modelProviders: {
+      api: [],
+      responses: [],
+      claude: [
+        { id: 'c-default', name: 'Claude缺省', claudeApiKey: 'k1', claudeApiModel: 'claude-3-7-sonnet' },
+        { id: 'c-bad-low', name: 'Claude过小', claudeApiKey: 'k2', claudeApiModel: 'claude-3-7-sonnet', claudeMaxModelTokens: 512 },
+        { id: 'c-bad-str', name: 'Claude空串', claudeApiKey: 'k3', claudeApiModel: 'claude-3-7-sonnet', claudeMaxModelTokens: '' },
+        { id: 'c-ok', name: 'Claude自定义', claudeApiKey: 'k4', claudeApiModel: 'claude-3-7-sonnet', claudeMaxModelTokens: 200000 }
+      ],
+      gemini: [
+        { id: 'g-default', name: 'Gemini缺省', geminiKey: 'k1', geminiModel: 'gemini-2.5-pro' },
+        { id: 'g-bad-zero', name: 'Gemini零值', geminiKey: 'k2', geminiModel: 'gemini-2.5-pro', geminiMaxModelTokens: 0 },
+        { id: 'g-bad-null', name: 'Gemini空值', geminiKey: 'k3', geminiModel: 'gemini-2.5-pro', geminiMaxModelTokens: null },
+        { id: 'g-1m', name: 'Gemini百万', geminiKey: 'k4', geminiModel: 'gemini-2.5-pro', geminiMaxModelTokens: 1000000 }
+      ]
+    },
+    defaultProviderId: 'g-default'
+  }
+
+  const f = fixture(t, initial)
+  const loaded = f.run()
+  assert.equal(loaded.enableHistoryBudgetTrim, undefined)
+  assert.equal(loaded.modelProviders.claude.find(r => r.id === 'c-default').claudeMaxModelTokens, 128000)
+  assert.equal(loaded.modelProviders.claude.find(r => r.id === 'c-bad-low').claudeMaxModelTokens, 128000)
+  assert.equal(loaded.modelProviders.claude.find(r => r.id === 'c-bad-str').claudeMaxModelTokens, 128000)
+  assert.equal(loaded.modelProviders.claude.find(r => r.id === 'c-ok').claudeMaxModelTokens, 200000)
+
+  assert.equal(loaded.modelProviders.gemini.find(r => r.id === 'g-default').geminiMaxModelTokens, 128000)
+  assert.equal(loaded.modelProviders.gemini.find(r => r.id === 'g-bad-zero').geminiMaxModelTokens, 128000)
+  assert.equal(loaded.modelProviders.gemini.find(r => r.id === 'g-bad-null').geminiMaxModelTokens, 128000)
+  assert.equal(loaded.modelProviders.gemini.find(r => r.id === 'g-1m').geminiMaxModelTokens, 1000000)
+
+  const gemVersionBefore = connectionVersion({ ...loaded.modelProviders.gemini[0], type: 'gemini' })
+  const claudeVersionBefore = connectionVersion({ ...loaded.modelProviders.claude[0], type: 'claude' })
+
+  const g = runGuoba(t, initial)
+  const before = g.run(`
+    const claudeForm = guoba.schemas.find(s => s.field === 'modelProviders.claude')
+    return {
+      claudeSchemas: claudeForm?.componentProps?.schemas || []
+    }
+  `)
+  assert.equal(before.topFields.includes('enableHistoryBudgetTrim'), false, '全局页不应再暴露 enableHistoryBudgetTrim')
+  assert.equal(before.displayed.enableHistoryBudgetTrim, undefined)
+
+  const claudeFields = before.returned.claudeSchemas.map(s => s.field)
+  const claudeMaxField = before.returned.claudeSchemas.find(s => s.field === 'claudeMaxModelTokens')
+  assert.ok(claudeMaxField, 'Claude 子表单应暴露 claudeMaxModelTokens')
+  assert.equal(claudeMaxField.component, 'InputNumber')
+  assert.equal(claudeMaxField.defaultValue, 128000)
+  assert.equal(claudeMaxField.componentProps?.min, 1024)
+  assert.equal(claudeFields.indexOf('claudeMaxModelTokens'), claudeFields.indexOf('claudeApiMaxToken') + 1)
+
+  const geminiFields = before.geminiSchemas.map(s => s.field)
+  const geminiMaxField = before.geminiSchemas.find(s => s.field === 'geminiMaxModelTokens')
+  assert.ok(geminiMaxField, 'Gemini 子表单应暴露 geminiMaxModelTokens')
+  assert.equal(geminiMaxField.component, 'InputNumber')
+  assert.equal(geminiMaxField.defaultValue, 128000)
+  assert.equal(geminiMaxField.componentProps?.min, 1024)
+  assert.equal(geminiFields.indexOf('geminiMaxModelTokens'), geminiFields.indexOf('geminiMaxOutputTokens') + 1)
+
+  const saved = g.run(`
+    const current = await guoba.getConfigData()
+    const nextClaude = structuredClone(current.modelProviders.claude)
+    const nextGemini = structuredClone(current.modelProviders.gemini)
+    nextClaude[0].claudeMaxModelTokens = 256000
+    nextGemini[0].geminiMaxModelTokens = 1000000
+    return await guoba.setConfigData({
+      'modelProviders.claude': nextClaude,
+      'modelProviders.gemini': nextGemini
+    }, { Result })
+  `)
+  assert.equal(saved.returned.ok, true)
+  assert.equal(saved.displayed.modelProviders.claude[0].claudeMaxModelTokens, 256000)
+  assert.equal(saved.displayed.modelProviders.gemini[0].geminiMaxModelTokens, 1000000)
+  assert.equal(connectionVersion({ ...saved.displayed.modelProviders.claude[0], type: 'claude' }), claudeVersionBefore)
+  assert.equal(connectionVersion({ ...saved.displayed.modelProviders.gemini[0], type: 'gemini' }), gemVersionBefore)
+  const reloaded = g.run()
+  assert.deepEqual(reloaded.displayed.modelProviders.claude, saved.displayed.modelProviders.claude)
+  assert.deepEqual(reloaded.displayed.modelProviders.gemini, saved.displayed.modelProviders.gemini)
+})
+
+test('resolveProviderForEvent 按 modelProviderId > providerInputControls 账号绑定 > 全局默认 解析，失效 ID 安全降级', t => {
+  const initial = {
+    providerConfigVersion: 1,
+    modelProviders: {
+      api: [{ id: 'a-default', name: '全局默认', apiKey: 'k1', model: 'gpt-4o' }],
+      responses: [{ id: 'r-web', name: 'Web专用', responsesApiKey: 'k2', responsesModel: 'o3' }],
+      claude: [],
+      gemini: [{ id: 'g-qq', name: 'QQ专用', geminiKey: 'k3', geminiModel: 'gemini-2.5-pro' }]
+    },
+    providerInputControls: [
+      { providerId: 'r-web', bindBotIds: ['web_adapter'], enableContextInjection: true, enableMcp: true },
+      { providerId: 'g-qq', bindBotIds: ['10001'], enableContextInjection: true, enableMcp: true }
+    ],
+    defaultProviderId: 'a-default'
+  }
+  const f = fixture(t, initial)
+  const providersUrl = JSON.stringify(moduleUrl('../utils/providers.js'))
+  f.run(`
+    const { resolveProviderForEvent } = await import(${providersUrl})
+    const source = Config.getConfig()
+
+    // 1. 有效的 e.modelProviderId 优先于 self_id 绑定
+    const byExplicit = resolveProviderForEvent({ self_id: 10001, modelProviderId: 'r-web' }, source)
+    assert.equal(byExplicit.id, 'r-web')
+
+    // 2. 失效/已删除的 e.modelProviderId 降级到账号绑定
+    const byDegradedBind = resolveProviderForEvent({ self_id: 10001, modelProviderId: 'deleted-id' }, source)
+    assert.equal(byDegradedBind.id, 'g-qq')
+
+    // 3. 失效 ID 且无绑定时降级到全局默认
+    const byDegradedDefault = resolveProviderForEvent({ self_id: 99999, modelProviderId: 'deleted-id' }, source)
+    assert.equal(byDegradedDefault.id, 'a-default')
+
+    // 4. 命中 self_id 或 bot.uin 绑定
+    assert.equal(resolveProviderForEvent({ self_id: 'web_adapter' }, source).id, 'r-web')
+    assert.equal(resolveProviderForEvent({ bot: { uin: 10001 } }, source).id, 'g-qq')
+
+    // 5. 未命中绑定或缺失账号标识回落全局默认
+    assert.equal(resolveProviderForEvent({ self_id: '88888' }, source).id, 'a-default')
+    assert.equal(resolveProviderForEvent({}, source).id, 'a-default')
+    assert.equal(resolveProviderForEvent(null, source).id, 'a-default')
+  `)
 })

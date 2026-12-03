@@ -123,7 +123,7 @@ const RECALL_SELECTOR_SYSTEM = [
   '仅输出 JSON：{"indices":[0,2]}；完全不相关时输出 {"indices":[]}，最多选择输入 limit 条。',
 ].join('\n')
 
-async function selectMemoriesWithLLM(memories, query, limit, provider, llm) {
+async function selectMemoriesWithLLM(memories, query, limit, provider, llm, event) {
   const resident = memories
     .filter(m => RESIDENT_KEYS.includes(m.factKey))
     .sort((a, b) => (b.importance || 0) - (a.importance || 0))
@@ -150,11 +150,17 @@ async function selectMemoriesWithLLM(memories, query, limit, provider, llm) {
 
   let result
   if (typeof llm === 'function') {
-    result = await llm(input, { provider, systemPrompt: RECALL_SELECTOR_SYSTEM })
+    const effectiveProvider = provider === 'current' && event?.modelProviderId ? event.modelProviderId : provider
+    result = await llm(input, { provider: effectiveProvider, systemPrompt: RECALL_SELECTOR_SYSTEM })
   } else {
+    let resolvedProvider = provider
+    if (resolvedProvider === 'current') {
+      const { resolveProviderForEvent } = await import('../providers.js')
+      resolvedProvider = resolveProviderForEvent(event).id
+    }
     const { SubLLM } = await import('../../model/SubLLM.js')
     const client = new SubLLM({
-      provider,
+      provider: resolvedProvider,
       systemPrompt: RECALL_SELECTOR_SYSTEM,
       temperature: 0,
       timeoutMs: 30000,
@@ -306,7 +312,7 @@ export async function buildMemoryPrompt(e, query, options = {}) {
   } else if (config.memoryRecallProvider) {
     try {
       selected = await selectMemoriesWithLLM(
-        memories, query || '', limit, config.memoryRecallProvider, options.llm,
+        memories, query || '', limit, config.memoryRecallProvider, options.llm, e,
       )
     } catch (err) {
       globalThis.logger?.warn?.(`[MemoryV2] LLM 记忆筛选失败，改用原有文字匹配：${err.message}`)
