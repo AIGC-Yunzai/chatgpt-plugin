@@ -591,3 +591,163 @@ test('Gemini 与 Claude 调用 McpTool 时不注入 sender/isAdmin/groupId，也
     { name: 'breath_search', arguments: { query: '柠檬塔', mode: 'manual' } }
   ])
 })
+
+test('Gemini 历史条数配置为字符串数字时按数值截断，不发生字符串拼接', async () => {
+  const messages = [
+    { role: 'user', content: 'u1' },
+    { role: 'assistant', content: 'a1' },
+    { role: 'user', content: 'u2' },
+    { role: 'assistant', content: 'a2' },
+    { role: 'user', content: 'u3' },
+    { role: 'assistant', content: 'a3' }
+  ]
+  const history = createAttemptHistory('gemini', messages)
+  let sentBody = null
+  const gemini = new CustomGoogleGeminiClient({
+    key: 'fixture-key',
+    model: 'fixture-model',
+    config: { ...Config, chatgptBlockCount: '2' },
+    ...history,
+    fetch: async (_url, options) => {
+      sentBody = JSON.parse(options.body)
+      return Response.json({
+        candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: 'ok' }] } }]
+      })
+    }
+  })
+  await gemini.sendMessage('u4', { parentMessageId: history.parentMessageId })
+  assert.equal(sentBody.contents.length, 3)
+  assert.equal(sentBody.contents[0].parts[0].text, 'u3')
+  assert.equal(sentBody.contents[2].parts[0].text, 'u4')
+})
+
+test('票03 - Gemini normalizeGeminiHistory 复用 25% 批裁口径（奇数向下取偶、无单轮双重裁剪且保持工具调用/返回成对）', async () => {
+  const makePairs = n => Array.from({ length: n }, (_, i) => [
+    { role: 'user', content: `u${i + 1}` },
+    { role: 'assistant', content: `a${i + 1}` }
+  ]).flat()
+
+  // 1) 历史 20 条 + 当前 1 条 = 21，上限 chatgptBlockCount=21（向下取偶为 20，含当前消息为 21）：不触发裁剪
+  const h20 = createAttemptHistory('gemini', makePairs(10))
+  let body20 = null
+  const c20 = new CustomGoogleGeminiClient({
+    key: 'fixture-key',
+    model: 'fixture-model',
+    config: { ...Config, chatgptBlockCount: 21 },
+    ...h20,
+    fetch: async (_url, options) => {
+      body20 = JSON.parse(options.body)
+      return Response.json({ candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: 'ok' }] } }] })
+    }
+  })
+  await c20.sendMessage('u11', { parentMessageId: h20.parentMessageId })
+  assert.equal(body20.contents.length, 21)
+  assert.equal(body20.contents[0].parts[0].text, 'u1')
+
+  // 2) 超限（24 条历史含工具轮 + 当前 1 条 = 25 > 21）：一次按 25% 批裁（floor(25*0.25/2)*2 = 6 条），且不切断工具对、首条为 user
+  const store = new Map()
+  let parentId
+  const addNode = (role, parts) => {
+    const id = `n-${store.size + 1}`
+    store.set(id, { id, parentMessageId: parentId, role, parts })
+    parentId = id
+  }
+  for (let i = 1; i <= 3; i++) {
+    addNode('user', [{ text: `u${i}` }])
+    addNode('model', [{ text: `a${i}` }])
+  }
+  // 第 4 轮（索引 6..9）包含完整工具调用与返回对
+  addNode('user', [{ text: 'u4-tool' }])
+  addNode('model', [{ functionCall: { name: 'lookup', args: {} } }])
+  addNode('user', [{ functionResponse: { name: 'lookup', response: { content: 'ok' } } }])
+  addNode('model', [{ text: 'a4-tool' }])
+  for (let i = 5; i <= 11; i++) {
+    addNode('user', [{ text: `u${i}` }])
+    addNode('model', [{ text: `a${i}` }])
+  }
+  let bodyBatch = null
+  const cBatch = new CustomGoogleGeminiClient({
+    key: 'fixture-key',
+    model: 'fixture-model',
+    config: { ...Config, chatgptBlockCount: 20 },
+    getMessageById: async id => store.get(id),
+    upsertMessage: async m => { store.set(m.id, m) },
+    fetch: async (_url, options) => {
+      bodyBatch = JSON.parse(options.body)
+      return Response.json({ candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: 'ok' }] } }] })
+    }
+  })
+  await cBatch.sendMessage('u12', { parentMessageId: parentId })
+  // 25 条超 21：裁掉最早 6 条（u1..a3），从 u4-tool 开始保留 19 条且工具对完整
+  assert.equal(bodyBatch.contents.length, 19)
+  assert.equal(bodyBatch.contents[0].role, 'user')
+  assert.equal(bodyBatch.contents[0].parts[0].text, 'u4-tool')
+  assert.ok(bodyBatch.contents[1].parts[0].functionCall)
+  assert.ok(bodyBatch.contents[2].parts[0].functionResponse)
+})
+
+test('票03 - Gemini 缓存诊断日志：debug 开启时输出最终出站 body 短哈希与 keyIdx（空段占位 -），关闭时不输出且不泄密', async () => {
+  const prevInfo = globalThis.logger.info
+  const infos = []
+  globalThis.logger.info = (...args) => infos.push(args.map(String).join(' '))
+  try {
+    const usageResp = () => Response.json({
+      candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: 'ok' }] } }],
+      usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 50, cachedContentTokenCount: 800, totalTokenCount: 1050 }
+    })
+
+    // 1) debug=true 且空 tools / 空 system：输出 tools=- sys=- c0=<8hex> keyIdx=1/3，且不含完整 API Key
+    const cDebugEmpty = new CustomGoogleGeminiClient({
+      key: 'SECRET-GEMINI-KEY-99999',
+      keyIndex: 1,
+      keyTotal: 3,
+      model: 'fixture-model',
+      debug: true,
+      config: { ...Config, debug: false },
+      ...createAttemptHistory('gemini'),
+      fetch: async () => usageResp()
+    })
+    await cDebugEmpty.sendMessage('你好', {})
+    const diagLineEmpty = infos.find(line => line.includes('缓存命中(800,'))
+    assert.ok(diagLineEmpty, '应输出缓存命中日志行')
+    assert.match(diagLineEmpty, /缓存诊断\(tools=- sys=- c0=[0-9a-f]{8} keyIdx=1\/3\)/)
+    assert.ok(!diagLineEmpty.includes('SECRET-GEMINI-KEY-99999'), '诊断日志不得泄露 API Key')
+
+    // 2) debug=true 且有 tools 与 system：输出三个 8 位短哈希
+    infos.length = 0
+    const cDebugFull = new CustomGoogleGeminiClient({
+      key: 'SECRET-GEMINI-KEY-99999',
+      keyIndex: 0,
+      keyTotal: 2,
+      model: 'fixture-model',
+      debug: true,
+      config: { ...Config, debug: false },
+      ...createAttemptHistory('gemini'),
+      fetch: async () => usageResp()
+    })
+    cDebugFull.addTools([{ name: 'ping', function: () => ({ name: 'ping', description: 'ping', parameters: { type: 'object', properties: {} } }), func: async () => 'pong' }])
+    await cDebugFull.sendMessage('你好', { system: '静态设定文本' })
+    const diagLineFull = infos.find(line => line.includes('缓存命中(800,'))
+    assert.match(diagLineFull, /缓存诊断\(tools=[0-9a-f]{8} sys=[0-9a-f]{8} c0=[0-9a-f]{8} keyIdx=0\/2\)/)
+    assert.ok(!diagLineFull.includes('静态设定文本'), '诊断日志不得打印明文系统提示')
+
+    // 3) debug=false：不输出缓存诊断段
+    infos.length = 0
+    const cNoDebug = new CustomGoogleGeminiClient({
+      key: 'SECRET-GEMINI-KEY-99999',
+      keyIndex: 0,
+      keyTotal: 2,
+      model: 'fixture-model',
+      debug: false,
+      config: { ...Config, debug: true },
+      ...createAttemptHistory('gemini'),
+      fetch: async () => usageResp()
+    })
+    await cNoDebug.sendMessage('你好', { system: '静态设定文本' })
+    const normalLine = infos.find(line => line.includes('缓存命中(800,'))
+    assert.ok(normalLine, '关闭 debug 时仍应保留原有缓存命中日志')
+    assert.doesNotMatch(normalLine, /缓存诊断/)
+  } finally {
+    globalThis.logger.info = prevInfo
+  }
+})

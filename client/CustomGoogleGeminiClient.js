@@ -15,6 +15,8 @@ import {
 } from '../utils/geminiReplyChannel.js'
 import { Config } from '../utils/config.js'
 import { syncInnerOs } from '../utils/innerOs.js';
+import { appendTimeContextToGeminiContents } from '../utils/timeContext.js'
+import { normalizeHistoryLimit, computeBatchEvictionDropCount } from '../utils/providerFallback.js'
 import { fetchWithConnectionRetry } from '../utils/network-retry.js'
 import { redactArgsForLog } from '../utils/toolArgRedaction.js'
 import { buildGeminiInlineParts, pickMediaList } from '../utils/visionPayload.js'
@@ -114,6 +116,8 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
     this.supportFunction = true
     this.debug = props.debug
     this.providerName = props.providerName || ''
+    this.keyIndex = Number.isInteger(props.keyIndex) ? props.keyIndex : -1
+    this.keyTotal = Number.isInteger(props.keyTotal) ? props.keyTotal : 0
   }
 
   /**
@@ -156,12 +160,8 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
     }
     let history = await this.getHistory(opt.parentMessageId)
 
-    let maxHistory = 0
-    if (Config.chatgptBlockCount) {
-      // 限制历史记录最大轮数（按条数限制） maxHistory 必须是偶数
-      maxHistory = Config.chatgptBlockCount;
-      if (maxHistory % 2 !== 0) maxHistory += 1; // 强制保证是偶数，防止 Gemini 角色交替报错
-    }
+    // 与 trimConversation 共用向下取偶口径，避免奇数上限引发单轮双重裁剪（ADR-0018）
+    const maxHistory = normalizeHistoryLimit(Config.chatgptBlockCount)
 
     // 面包版 思考模式/全局破限：确保第一条 user 消息使用最新配置，并持久化到 Redis
     // 开启回复通道协议时跳过 syncInnerOs，避免原地改写并持久化首条 user 落库消息
@@ -277,6 +277,24 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       return { role, parts: restored }
     })
 
+    // 尾部动态上下文按固定顺序（群聊记录→上下文注入→自主回复提示→引用图失败提示→时间上下文）
+    // 统一在客户端层落位，避免协议旁路或主备切换时丢段，且在 ADR-0010 turnParts 回放之后作用于出站副本。
+    const joinTailSegments = segments => segments
+      .filter(s => typeof s === 'string' && s.trim())
+      .join('\n\n')
+    const replyChannelTailContext = joinTailSegments([
+      opt.groupContext,
+      opt.autoReplyPrompt,
+      opt.quotedImageFailureHint
+    ])
+    const plainTailContext = joinTailSegments([
+      opt.groupContext,
+      opt.contextInjection,
+      opt.autoReplyPrompt,
+      opt.quotedImageFailureHint,
+      opt.timeContext
+    ])
+
     let body = {
       // 不去兼容官方的简单格式了，直接用，免得function还要转换
       /**
@@ -291,9 +309,11 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
           contents: rawContents,
           systemMessage,
           style: replyChannelStyle,
-          contextInjection: opt.contextInjection
+          tailContext: replyChannelTailContext,
+          contextInjection: opt.contextInjection,
+          timeContext: opt.timeContext
         })
-        : rawContents,
+        : appendTimeContextToGeminiContents(rawContents, plainTailContext),
       safetySettings: [
         { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.OFF },
         { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.OFF },
@@ -374,6 +394,17 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
     if (this.debug) {
       logger.info("body: " + JSON.stringify(body, null, 2))
     }
+    const diagEnabled = Boolean(this.debug ?? Config.debug)
+    let cacheDiagInfo = ''
+    if (diagEnabled) {
+      const toolsHash = shortHash8(body.tools)
+      const sysHash = shortHash8(body.system_instruction)
+      const firstContentHash = shortHash8(body.contents?.[0])
+      const keyIdxPart = this.keyTotal > 0 && this.keyIndex >= 0
+        ? ` keyIdx=${this.keyIndex}/${this.keyTotal}`
+        : ''
+      cacheDiagInfo = ` | 缓存诊断(tools=${toolsHash} sys=${sysHash} c0=${firstContentHash}${keyIdxPart})`
+    }
     let result = await fetchWithConnectionRetry(this.fetch, url, {
       method: 'POST',
       body: JSON.stringify(body),
@@ -438,7 +469,7 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
         const cacheReadInfo = reportedCacheReadTokens == null
           ? ''
           : ` | 缓存命中(${cacheReadTokens}, ${cacheHitRate.toFixed(1)}%)`;
-        logger.info(`[Chatgpt][Gemini]${this.providerName ? `[${this.providerName}]` : ''} 输入Token(${numTokens})${maxTokens ? ` | 回复上限(${maxTokens})` : ''} | 回答Token(${outTokens})${reasoningInfo} | 累计Token(${totalTokenCount})${cacheReadInfo}`);
+        logger.info(`[Chatgpt][Gemini]${this.providerName ? `[${this.providerName}]` : ''} 输入Token(${numTokens})${maxTokens ? ` | 回复上限(${maxTokens})` : ''} | 回答Token(${outTokens})${reasoningInfo} | 累计Token(${totalTokenCount})${cacheReadInfo}${cacheDiagInfo}`);
       }
     } catch (err) {
       logger.info(`[Chatgpt][Gemini] 打印 Token 日志失败: ${err.message}`);
@@ -692,6 +723,7 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       };
 
       // 达到工具调用上限时：统一通过 toolMode='NONE' 传递信号（普通模式禁用工具；回复通道协议收紧为仅允许终结回复工具）
+      // 工具回调轮不再改写 responseOpt.system，保持静态基线与首轮逐字节一致以命中前缀缓存（ADR-0018）。
       if (toolLimitReached) {
         if (useReplyChannel) {
           logger.warn(`[ChatGPT][Gemini] 回复通道协议工具调用已达最大轮次上限 ${maxToolRounds} 轮，收紧下一轮仅允许调用 ${REPLY_CHANNEL_TOOL_NAME}`)
@@ -699,16 +731,6 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
           logger.warn(`Gemini工具调用已达最大轮次上限 ${maxToolRounds} 轮，强制下一轮不使用工具`)
         }
         responseOpt.toolMode = 'NONE'
-      }
-
-      // 开启回复通道协议时不向 system 拼接“不要再次调用工具”，保持静态基线纯净并允许 soliumbra_reply 收尾
-      if (!useReplyChannel) {
-        const toolResultPrefix = "以下是工具调用的结果，请直接回答用户，不要再次调用工具：\n\n";
-        if (responseOpt.system) {
-          responseOpt.system = toolResultPrefix + responseOpt.system;
-        } else {
-          responseOpt.system = toolResultPrefix;
-        }
       }
 
       // 递归直到返回text
@@ -772,6 +794,12 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
   }
 }
 
+function shortHash8(value) {
+  if (value == null) return '-'
+  if (Array.isArray(value) && value.length === 0) return '-'
+  return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 8)
+}
+
 /**
  * 处理成单独的text
  * @param {Content} responseContent
@@ -790,7 +818,7 @@ function normalizeGeminiHistory(history, maxHistory = 0) {
   let normalized = Array.isArray(history) ? history.filter(Boolean) : []
 
   if (maxHistory > 0 && normalized.length > maxHistory) {
-    let start = normalized.length - maxHistory
+    let start = computeBatchEvictionDropCount(normalized.length, maxHistory)
 
     // Gemini requires a functionResponse turn to be immediately preceded by
     // its model functionCall turn. Include the whole tool exchange when the

@@ -1068,7 +1068,7 @@ export class chatgpt extends plugin {
       const options = automatic && e.isGroup
         ? { groupAutoReply: true, onAnswerRequest, settings: { enableGroupContext: true, groupContextFromLatest: true } }
         : {}
-      let chatMessage = await Core.sendMessage.bind(this)(prompt, conversation, profile.id, e, { ...options, allowFallback: true, providerSource })
+      let chatMessage = await Core.sendMessage.bind(this)(prompt, conversation, profile.id, e, { ...options, allowFallback: true, providerSource, sessionKey: key })
       if (chatMessage?.noMsg) {
         return false
       }

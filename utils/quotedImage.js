@@ -14,8 +14,8 @@ const VISION_JPEG_QUALITY = 85
 /** 这些格式在阈值内原样送出；其它格式（bmp/avif…）模型侧不一定认，统一转 jpeg */
 const VISION_SUPPORTED_FORMATS = new Set(['jpeg', 'png', 'webp', 'gif'])
 
-/** 有引用图取不到时追加给模型的当轮提示；只能进 system，写进用户消息会被持久化进对话历史 */
-const QUOTED_IMAGE_FAILURE_HINT = '（引用的图片获取失败，请勿臆测图片内容）'
+/** 有引用图取不到时追加给模型的当轮提示；非 Gemini 进 system，Gemini 下沉至尾部动态上下文，均不写入对话历史 */
+export const QUOTED_IMAGE_FAILURE_HINT = '（引用的图片获取失败，请勿臆测图片内容）'
 
 /**
  * 把「引用图失败」提示并入本轮系统指令

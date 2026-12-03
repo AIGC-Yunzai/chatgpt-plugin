@@ -89,7 +89,7 @@ for (const type of Object.keys(responses)) {
     for (const request of requests) {
       const history = requestMessages(type, request)
       assert.deepEqual(history.slice(0, 48).map(textOf), messages.map(m => m.content))
-      assert.equal(textOf(history[48]), '请查询')
+      assert.equal(textOf(history[48]), '请查询\n\nCurrent time: 现在.')
     }
     const followup = requestMessages(type, requests[1])
     if (type === 'api') {
@@ -145,7 +145,7 @@ test('Responses 官网续聊只发送增量，工具回填使用本轮 ID；账�
     respond = (body, n) => responses.responses('回答', n === 1)
     const conversation = { messages, previousResponseId: 'previous-turn', actualProviderId: row.id, actualProviderVersion: connectionVersion({ ...row, type: 'responses' }) }
     await core.sendMessage('继续', conversation, row.id, event, { enableSmart: true })
-    assert.equal(requests[0].input, '继续')
+    assert.equal(requests[0].input, '继续\n\nCurrent time: 现在.')
     assert.equal(requests[0].previous_response_id, 'previous-turn')
     assert.equal(requests[1].previous_response_id, 'response-tool')
     assert.deepEqual(requests[1].input, [{ type: 'function_call_output', call_id: call.id, output: '查询完成' }])

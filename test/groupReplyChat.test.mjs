@@ -346,9 +346,12 @@ test(`${type} 不续接升级前历史，成功问答按 3600 秒和 50 条写�
   const row = resolveProvider()
   const key = providerConversationKey(row, '123')
   let turn = 0
-  scriptedResponse = async (prompt, conversation, id) => {
+  scriptedResponse = async (prompt, conversation, id, _e, opts) => {
     assert.equal(id, row.id)
-    assert.equal(conversation.messages.filter(m => ['user', 'assistant'].includes(m.role)).length, Math.min(turn * 2, 50))
+    assert.equal(opts.sessionKey, key)
+    // 50 条上限在 turn=25 结束后触顶（52 条 -> 25% 批裁掉 12 条剩 40 条），turn=26 启动时应携带 40 条且不再触顶（ADR-0018）
+    const expectedLen = turn <= 25 ? turn * 2 : 40
+    assert.equal(conversation.messages.filter(m => ['user', 'assistant'].includes(m.role)).length, expectedLen)
     if (turn === 0) assert.equal(conversation.parentMessageId, undefined)
     else assert.equal(conversation.messages.at(-1).content, `回答${turn - 1}`)
     return { text: `回答${turn}`, id: `reply-${turn}`, actualProviderId: row.id, actualProviderVersion: connectionVersion(row) }
@@ -361,8 +364,8 @@ test(`${type} 不续接升级前历史，成功问答按 3600 秒和 50 条写�
   assert.equal(writes.length, 27)
   assert.ok(writes.every(write => write.key === key && write.options.EX === 3600))
   const messages = JSON.parse(saved.get(key)).messages
-  assert.equal(messages.length, 50)
-  assert.equal(messages[0].content, '问题2')
+  assert.equal(messages.length, 42)
+  assert.equal(messages[0].content, '问题6')
   assert.equal(messages.at(-1).content, '回答26')
 })
 }

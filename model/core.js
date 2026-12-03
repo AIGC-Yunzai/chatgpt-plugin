@@ -23,7 +23,7 @@ import { mergeTrustedToolArgs } from '../utils/tools/AbstractTool.js'
 import { ClaudeAPIClient } from '../client/ClaudeAPIClient.js'
 import { getMessageById, upsertMessage } from '../utils/history.js'
 import { getContextInjection, withContextInjection } from '../utils/contextInjection.js'
-import { shouldUseGeminiReplyChannel } from '../utils/geminiReplyChannel.js'
+import { buildTimeContext } from '../utils/timeContext.js'
 import { v4 as uuid } from 'uuid'
 import fetch from 'node-fetch'
 import { CustomGoogleGeminiClient } from '../client/CustomGoogleGeminiClient.js'
@@ -60,7 +60,7 @@ import { getEnabledHostedBuiltinTools } from '../utils/hostedTools.js'
 import { newFetch } from '../utils/proxy.js'
 import Keyv from 'keyv'
 import crypto from 'crypto'
-import { loadQuotedImages, resolveTurnSystem } from '../utils/quotedImage.js'
+import { loadQuotedImages, resolveTurnSystem, QUOTED_IMAGE_FAILURE_HINT } from '../utils/quotedImage.js'
 import { buildOpenAIContent, buildResponsesInput } from '../utils/visionPayload.js'
 import { sendToolCallForwardMsg, sendToolRoundTextForwardMsg } from '../utils/toolForward.js'
 import { normalizeModelText } from '../utils/thinking.js'
@@ -208,18 +208,6 @@ function mergeSystemPrompt(systemPrompt, e, opt = {}) {
   if (Config.enableChatSuno) {
     systemPrompt += '如果我要求你生成音乐或写歌，你需要回复适合Suno生成音乐的信息。请使用Verse、Chorus、Bridge、Outro和End等关键字对歌词进行分段，如[Verse 1]。音乐信息需要使用markdown包裹的JSON格式回复给我，结构为```json{"option": "Suno", "tags": "style", "title": "title of the song", "lyrics": "lyrics"}```。'
   }
-  // 感知现实时间
-  if (Config.getCurrentTime) {
-    function buildConversationTimeline(reply_Timestamps) {
-      if (!reply_Timestamps?.length) return ''
-      return '\nConversation timeline:\n' + reply_Timestamps.map((ts, i) =>
-        `- ${formatDate(new Date(ts))}`
-      ).join('\n')
-    }
-
-    systemPrompt += `\nCurrent time: ${formatDate(new Date())}.`
-    systemPrompt += buildConversationTimeline(opt.replyTimestamps)
-  }
   return systemPrompt
 }
 
@@ -264,7 +252,7 @@ class Core {
     }
     const prepared = {}
     const owner = this
-    return runProviderFallback(main, backup, async (row, state) => {
+    return runProviderFallback(main, backup, async (row, state, attemptIndex) => {
       if (!String(row[KEY_FIELDS[row.type]] || '').split(/[,，;]/).some(key => key.trim())) throw new Error(`${providerLabel(row)} 尚未配置密钥`)
       const cfg = providerConfig(row, source)
       cfg[PROMPT_FIELDS[row.type]] = main[PROMPT_FIELDS[main.type]]
@@ -284,7 +272,7 @@ class Core {
         return newFetch(...args)
       }
       const result = await Core.prototype.sendWithProvider.call(context, prompt, nextConversation, row.type, event,
-        { ...opt, prepared, history, request, providerName: row.name, onToolStart: () => { state.irreversible = true } }, cfg)
+        { ...opt, prepared, history, request, providerName: row.name, attemptIndex, onToolStart: () => { state.irreversible = true } }, cfg)
       if (result?.refused && !result.text) result.text = '模型拒绝回答'
       if (result) { result.actualProviderId = row.id; result.actualProviderVersion = connectionVersion(row); result.actualStore = cfg.responsesStore === true }
       return result
@@ -293,6 +281,13 @@ class Core {
 
   async sendWithProvider(prompt, conversation, use, e, opt, Config) {
     const { getMessageById, upsertMessage } = opt.history
+    // 现实时间与对话时间线独立下传客户端尾部（不进入 systemPrompt，也不改写 prompt），
+    // 同一轮主备重试复用同一份时间戳文本以保持前缀与行为一致。
+    const timeContext = Config.getCurrentTime
+      ? (opt.prepared
+        ? (opt.prepared.timeContext ??= buildTimeContext(conversation.replyTimestamps, formatDate))
+        : buildTimeContext(conversation.replyTimestamps, formatDate))
+      : ''
 
     /**
      * 上下文超限后清空当前会话。key 必须与 apps/chat.js 落盘时同一套算法
@@ -334,7 +329,8 @@ class Core {
     if (opt.disableTools) opt.enableSmart = false
     use = normalizeChatMode(use)
     const toolOptions = {
-      enableMcp: Boolean(Config.enableMcp) && Config.providerEnableMcp !== false
+      enableMcp: Boolean(Config.enableMcp) && Config.providerEnableMcp !== false,
+      groupMerge: Boolean(Config.groupMerge)
     }
     const hooksConfig = (Boolean(Config.enableHooks) && Config.enableContextInjection !== false)
       ? Config
@@ -378,7 +374,8 @@ class Core {
           parentMessageId: conversation.parentMessageId,
           conversationId: conversation.conversationId,
           max_tokens: Config.claudeApiMaxToken,
-          temperature: Config.claudeApiTemperature
+          temperature: Config.claudeApiTemperature,
+          ...(timeContext ? { timeContext } : {})
         }
         let claudeTools = []
         if (opt.enableSmart) {
@@ -435,11 +432,16 @@ class Core {
         return await client.sendMessage(promptForClaude, option)
       }
     } else if (use === 'gemini') { // 使用接口 ##############################
+      const pickedKey = typeof Config.pickGeminiKey === 'function'
+        ? Config.pickGeminiKey(opt.sessionKey, opt.attemptIndex ?? 0)
+        : { key: Config.getGeminiKey, index: -1, total: 0 }
       let client = new CustomGoogleGeminiClient({
         config: Config, fetch: opt.request, onToolStart: opt.onToolStart, ...opt.history,
         e,
         userId: e.sender.user_id,
-        key: Config.getGeminiKey,
+        key: pickedKey.key,
+        keyIndex: pickedKey.index,
+        keyTotal: pickedKey.total,
         model: Config.geminiModel,
         baseUrl: Config.geminiBaseUrl,
         providerName: opt.providerName,
@@ -461,7 +463,8 @@ class Core {
         paimon_globalInnerOs: Config.paimon_globalInnerOs,
         thinkingLevel: Config.geminiThinkingLevel || '',
         geminiReplyChannel: !opt.disableTools && replyChannelMode !== 'off',
-        geminiReplyChannelStyle: replyChannelMode === 'neutral' ? 'neutral' : 'meow'
+        geminiReplyChannelStyle: replyChannelMode === 'neutral' ? 'neutral' : 'meow',
+        ...(timeContext ? { timeContext } : {})
       }
 
       // 记录点: opt.medias —— 引用图统一走 quotedImage
@@ -480,28 +483,51 @@ class Core {
 
       system = mergeSystemPrompt(system, e, { replyTimestamps: conversation.replyTimestamps })
 
+      let groupContext = ''
       if (opt.settings.enableGroupContext && e.isGroup) {
-        let chats = await msgHistoryMgr.getGroupHistoryContext(e, Config.groupContextLength, { fromLatest: opt.settings.groupContextFromLatest })
-        const namePlaceholder = '[name]'
-        const defaultBotName = 'GeminiPro'
-        const groupContextTip = Config.groupContextTip
-        let botName = e.isGroup ? (e.group.pickMember(getUin(e)).card || e.group.pickMember(getUin(e)).nickname) : e.bot.nickname
-        system = system.replaceAll(namePlaceholder, botName || defaultBotName) +
-          ((opt.settings.enableGroupContext && e.group_id) ? groupContextTipFor(groupContextTip, opt) : '')
-        system += groupRecipientHint(e.sender.card || e.sender.nickname, e.sender.user_id, opt)
-        system += `the group name is ${e.group.name || e.group_name}, group id is ${e.group_id}.`
-        system += `Your nickname is ${botName} in the group,`
-        if (chats) {
-          system += 'There is the conversation history in the group, you must chat according to the conversation history context"'
-          system += chats
-            .map(chat => {
-              let sender = chat.sender || {}
-              return `【${sender.card || sender.nickname}】(qq：${sender.user_id}, ${roleMap[sender.role] || 'normal user'}，${sender.area ? 'from ' + sender.area + ', ' : ''} ${sender.age} years old, 群头衔：${sender.title}, gender: ${sender.sex}, time：${formatDate(new Date(chat.time * 1000))}, messageId: ${chat.message_id}) 说：${chat.raw_message}`
-            })
-            .join('\n')
+        try {
+          const namePlaceholder = '[name]'
+          const defaultBotName = 'GeminiPro'
+          const member = e.group?.pickMember?.(getUin(e))
+          const botName = member?.card || member?.nickname || ''
+          // [name] 在同群内保持稳定，留在静态基线；群聊记录与每轮提问者提示统一移入尾部动态上下文（ADR-0018）。
+          system = system.replaceAll(namePlaceholder, botName || defaultBotName)
+          const fetchGroupChats = () => msgHistoryMgr.getGroupHistoryContext(e, Config.groupContextLength, { fromLatest: opt.settings.groupContextFromLatest })
+          const chats = opt.prepared
+            ? (opt.prepared.geminiGroupChats ??= await fetchGroupChats())
+            : await fetchGroupChats()
+          const groupContextTip = Config.groupContextTip
+          let text = e.group_id ? groupContextTipFor(groupContextTip, opt) : ''
+          text += groupRecipientHint(e.sender?.card || e.sender?.nickname, e.sender?.user_id, opt)
+          text += `the group name is ${e.group?.name || e.group_name}, group id is ${e.group_id}.`
+          if (botName) {
+            text += `Your nickname is ${botName} in the group,`
+          }
+          if (Array.isArray(chats) && chats.length > 0) {
+            text += 'There is the conversation history in the group, you must chat according to the conversation history context"'
+            text += chats
+              .map(chat => {
+                let sender = chat.sender || {}
+                const rawMessage = typeof chat.raw_message === 'string' ? chat.raw_message : ''
+                if (rawMessage.startsWith('建议的回复')) {
+                  return ''
+                }
+                return `【${sender.card || sender.nickname}】(qq：${sender.user_id}, ${roleMap[sender.role] || 'normal user'}，${sender.area ? 'from ' + sender.area + ', ' : ''} ${sender.age} years old, 群头衔：${sender.title}, gender: ${sender.sex}, time：${formatDate(new Date(chat.time * 1000))}, messageId: ${chat.message_id}) 说：${rawMessage}`
+              })
+              .filter(Boolean)
+              .join('\n')
+          }
+          groupContext = text
+        } catch (err) {
+          logger.warn('[ChatGPT] 获取群聊聊天记录失败，本次对话不携带聊天记录', err)
         }
       }
-      option.system = system
+      option.system = resolveTurnSystem(opt.prepared, system, false)
+      if (groupContext) option.groupContext = groupContext
+      const contextInjection = await getContextInjection(opt.prepared, hooksConfig, conversation)
+      if (contextInjection) option.contextInjection = contextInjection
+      if (opt.groupAutoReply) option.autoReplyPrompt = groupAutoReplyPrompt
+      if (quotedFailed) option.quotedImageFailureHint = QUOTED_IMAGE_FAILURE_HINT
       option.replyPureTextCallback = opt.settings.replyPureTextCallback || (async (msg) => {
         if (msg) {
           await e.reply(msg, true)
@@ -516,17 +542,6 @@ class Core {
       option.sf_markdownPic = Config.sf_markdownPic
       option.auto_makeForwardMsg = Config.auto_makeForwardMsg
 
-      // 缓存只保留基础静态 system（不含上下文注入与引用图失败提示），
-      // 防止主备提供商开/关回复通道协议不一致时经由 prepared.system 串用或漏掉注入内容。
-      const baseSystem = resolveTurnSystem(opt.prepared, option.system, false)
-      let turnSystem = baseSystem
-      if (shouldUseGeminiReplyChannel(option)) {
-        const contextInjection = await getContextInjection(opt.prepared, hooksConfig, conversation)
-        if (contextInjection) option.contextInjection = contextInjection
-      } else {
-        turnSystem = await withContextInjection(opt.prepared, hooksConfig, baseSystem, conversation)
-      }
-      option.system = appendGroupAutoReplyPrompt(resolveTurnSystem(opt.prepared, turnSystem, quotedFailed, { useCache: false }), opt)
       return await client.sendMessage(prompt, option)
     } else if (use === 'responses') { // OpenAI Responses API ##############################
       const completionParams = {}
@@ -616,7 +631,8 @@ class Core {
         instructions,
         completionParams,
         store: Config.responsesStore === true,
-        previousResponseId: Config.responsesStore ? conversation.previousResponseId : undefined
+        previousResponseId: Config.responsesStore ? conversation.previousResponseId : undefined,
+        ...(timeContext ? { timeContext } : {})
       }
 
       try {
@@ -739,6 +755,7 @@ class Core {
       }
       option.systemMessage = system
       option.paimon_globalInnerOs = Config.paimon_globalInnerOs
+      if (timeContext) option.timeContext = timeContext
       if (conversation) {
         if (!conversation.conversationId) {
           conversation.conversationId = uuid()
@@ -1059,10 +1076,13 @@ async function executeResponsesToolCalls(core, e, toolCalls, funcMap, isAdmin, s
 /**
  * 收集tools
  * @param e
- * @param {{ enableMcp?: boolean }} [options]
+ * @param {{ enableMcp?: boolean, groupMerge?: boolean }} [options]
  * @return {Promise<{systemAddition, funcMap: {}, promptAddition: string}>}
  */
-async function collectTools(e, { enableMcp = Config.enableMcp } = {}) {
+async function collectTools(e, { enableMcp = Config.enableMcp, groupMerge = false } = {}) {
+  // 仅在开启「群组消息合并」的群聊中固定 tools 声明列表：把主人独占沙箱与 KickOut/HandleMsg 的提问者闸
+  // 后移至工具内自查，防止主人与普通群友交替发言抖动 tools 前缀击穿缓存（ADR-0018）；Bot 闸仍留在注册层。
+  const keepFixedGroupTools = Boolean(e?.isGroup && groupMerge)
   /** 搜索/网络来源 总工具 */
   const serpToolMap = {
     'geminiSearchTool': GeminiSearchTool,
@@ -1148,9 +1168,9 @@ async function collectTools(e, { enableMcp = Config.enableMcp } = {}) {
     { condition: Config.poke_userIDs, ToolClass: SendGroupPokeTool },
     { condition: Config.agent_MarkmapToolSwitch, ToolClass: GenerateMarkmapTool },
     { condition: Config.agent_SandboxSwitch, ToolClass: SandboxJSTool },
-    { condition: Config.agent_LocalSandboxSwitch && (!Config.localSandboxMasterOnly || e.isMaster), ToolClass: LocalSandboxTool },
-    { condition: Config.agent_RemoteSandboxSwitch && (!Config.remoteSandboxMasterOnly || e.isMaster), ToolClass: RemoteSandboxTool },
-    { condition: Config.agent_VercelSandboxSwitch && (!Config.vercelSandboxMasterOnly || e.isMaster), ToolClass: VercelSandboxTool },
+    { condition: Config.agent_LocalSandboxSwitch && (keepFixedGroupTools || !Config.localSandboxMasterOnly || e.isMaster), ToolClass: LocalSandboxTool },
+    { condition: Config.agent_RemoteSandboxSwitch && (keepFixedGroupTools || !Config.remoteSandboxMasterOnly || e.isMaster), ToolClass: RemoteSandboxTool },
+    { condition: Config.agent_VercelSandboxSwitch && (keepFixedGroupTools || !Config.vercelSandboxMasterOnly || e.isMaster), ToolClass: VercelSandboxTool },
     { condition: Config.getPixivTool, ToolClass: GetPixivApiLoliconTool },
     { condition: Config.switch_EmojiTool, ToolClass: EmojiTool },
     { condition: Config.enableMemory, ToolClass: MemoryTool },
@@ -1206,7 +1226,7 @@ async function collectTools(e, { enableMcp = Config.enableMcp } = {}) {
         .filter(([key]) => Config.toolGroupAdminArr.includes(key))
         .filter(([key]) => {
           if (masterOnlyKeys.includes(key)) {
-            return e.isMaster || ['admin', 'owner'].includes(e.sender.role)
+            return keepFixedGroupTools || e.isMaster || ['admin', 'owner'].includes(e.sender?.role)
           }
           return allowedAdminKeys.includes(key)
         })

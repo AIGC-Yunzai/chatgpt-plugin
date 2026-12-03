@@ -13,6 +13,7 @@ import {
   validatedApiUrl
 } from '../sandboxIO.js'
 import { AbstractTool } from './AbstractTool.js'
+import { checkSandboxMasterOnly } from './sandboxMasterGuard.js'
 
 const RETRYABLE_STATUS = new Set([502, 503, 504])
 const MAX_CALL_FORWARD_CHARS = 6000
@@ -174,6 +175,9 @@ export class VercelSandboxTool extends AbstractTool {
   }
 
   func = async function (args, e) {
+    const denied = checkSandboxMasterOnly(Config.vercelSandboxMasterOnly, e, 'Vercel 沙箱')
+    if (denied) return denied
+
     let planned
     try {
       planned = await buildSandboxSubAgentPlan('vercel', args?.task, e)

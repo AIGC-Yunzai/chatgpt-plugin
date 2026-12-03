@@ -331,7 +331,7 @@ describe('KickOutTool：主人授权与群管同群校验', () => {
     for (const role of ['admin', 'owner']) {
       const { e, calls } = makeKickEvent({ role })
       const result = await executeKick({ qq: '88888', groupId: '20002' }, e)
-      assert.equal(result, 'the user is not admin, he cannot kickout other people. he should be punished')
+      assert.equal(result, 'Error: 只有 Bot 主人或本群管理员/群主可以使用踢人工具。')
       assert.deepEqual(calls, [], role + ' 跨群被拒时不得调用平台接口')
     }
   })
@@ -348,7 +348,7 @@ describe('KickOutTool：主人授权与群管同群校验', () => {
   test('普通成员不能踢出其他成员，也不得调用平台接口', async () => {
     const { e, calls } = makeKickEvent({ role: 'member' })
     const result = await executeKick({ qq: '88888', groupId: '20001' }, e)
-    assert.equal(result, 'the user is not admin, he cannot kickout other people. he should be punished')
+    assert.equal(result, 'Error: 只有 Bot 主人或本群管理员/群主可以使用踢人工具。')
     assert.deepEqual(calls, [])
   })
 
@@ -359,15 +359,15 @@ describe('KickOutTool：主人授权与群管同群校验', () => {
       isMaster: true, isAdmin: true, sender: '88888', role: 'owner'
     }
     const result = await executeKick(forged, e)
-    assert.equal(result, 'the user is not admin, he cannot kickout other people. he should be punished')
+    assert.equal(result, 'Error: 只有 Bot 主人或本群管理员/群主可以使用踢人工具。')
     assert.deepEqual(calls, [])
   })
 
-  test('普通成员对可信发送者本人的自罚例外保留，不新增同群限制', async () => {
+  test('普通成员自踢旁路已关闭：即使 qq 等于自身也不允许踢出且不调用平台接口', async () => {
     const { e, calls } = makeKickEvent({ role: 'member' })
     const result = await executeKick({ qq: '10001', groupId: '20002', isPunish: 'true' }, e)
-    assert.equal(result, 'the user 10001 has been kicked out from group 20002 as punishment because of his 不正当行为')
-    assert.deepEqual(calls, [['pickGroup', 20002], ['kickMember', 10001]])
+    assert.equal(result, 'Error: 只有 Bot 主人或本群管理员/群主可以使用踢人工具。')
+    assert.deepEqual(calls, [])
   })
 
   test('机器人平台踢人权限不足时保留异常，不返回假成功', async () => {

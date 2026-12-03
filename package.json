@@ -52,7 +52,7 @@
   },
   "scripts": {
     "test:avatar": "node --test --test-force-exit test/avatarReply.test.mjs test/avatarFolders.test.mjs && node --experimental-test-module-mocks --test --test-force-exit test/avatarReplyConfig.test.mjs",
-    "test:group-reply": "node --experimental-test-module-mocks --test --test-force-exit test/groupReply.test.mjs test/groupReplyCore.test.mjs test/groupReplyChat.test.mjs",
+    "test:group-reply": "node --experimental-test-module-mocks --test --test-force-exit test/groupReply.test.mjs test/groupReplyCore.test.mjs test/groupReplyChat.test.mjs test/groupMergeFixedTools.test.mjs",
     "test:memory": "node --experimental-test-module-mocks --test --test-force-exit test/memoryV2.test.js test/memoryProvider.test.js test/memoryApps.test.mjs test/atGraph.test.mjs test/atGraphAvatars.test.mjs",
     "test:config": "node --test --test-force-exit test/configArrayMerge.test.js test/configBaseUrl.test.js test/configGroupReply.test.js test/providerConfig.test.js test/botReplyWhitelist.test.mjs test/entryImportSave.test.mjs",
     "test:tools": "node --test --test-force-exit test/githubTool.test.js test/opencodeWebSearchTool.test.js test/exaWebFetchTool.test.js test/parallelWebFetchTool.test.js test/tavilyTools.test.js test/webFetchTransport.test.js test/webContent.test.js test/localWebTools.test.js test/toolContext.test.js test/toolArgRedaction.test.js test/groupAdminTools.test.js test/emojiLikeTool.test.js && node test/htmlTool.check.mjs && node test/render/htmlRender.template.check.mjs && node --experimental-test-module-mocks --test --test-force-exit test/htmlToolSend.test.mjs",
@@ -61,7 +61,7 @@
     "test:meme": "node test/meme/run.mjs",
     "test:meme:fast": "node test/meme/run.mjs --skip-slow",
     "test:meme:mutants": "node test/meme/run.mjs --all-mutants",
-    "test:providers": "node --experimental-test-module-mocks --test --test-force-exit test/providerFallback.test.mjs test/providerMenu.test.mjs test/providerSources.test.mjs test/providerClients.test.mjs test/providerContext.test.mjs test/providerModels.test.mjs test/promptMenu.test.mjs test/geminiReplyChannel.test.mjs test/geminiProviderMcp.test.mjs test/providerBotBinding.test.mjs",
+    "test:providers": "node --experimental-test-module-mocks --test --test-force-exit test/providerFallback.test.mjs test/providerMenu.test.mjs test/providerSources.test.mjs test/providerClients.test.mjs test/providerContext.test.mjs test/providerModels.test.mjs test/promptMenu.test.mjs test/geminiReplyChannel.test.mjs test/geminiProviderMcp.test.mjs test/providerBotBinding.test.mjs test/timeContextTailSink.test.mjs test/providerContextInjection.test.mjs",
     "test:thinking": "node --test --test-force-exit test/thinking.test.mjs test/postprocessors.test.mjs && node --experimental-test-module-mocks --test --test-force-exit test/toolRoundTextForward.test.mjs",
     "test:help": "node --experimental-test-module-mocks --test --test-force-exit test/helpView.test.mjs",
     "test:emoji": "node --experimental-test-module-mocks --test --test-force-exit test/emojiUndo.test.mjs",

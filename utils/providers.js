@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { Config } from './config.js'
 import { eventBotId } from './botReplyWhitelist.js'
 import { findProvider, MODEL_FIELDS, PROVIDER_FIELDS, connectionVersion } from './providerProfiles.js'
@@ -53,6 +54,19 @@ export function providerConfig(row, source = Config.getConfig()) {
     const keys = parseGeminiKeys()
     return keys[Math.floor(Math.random() * keys.length)] || ''
   } })
+  Object.defineProperty(config, 'pickGeminiKey', {
+    value(sessionKey, retryOffset = 0) {
+      const keys = parseGeminiKeys()
+      const total = keys.length
+      if (total === 0) return { key: '', index: -1, total: 0 }
+      const offset = Number.isFinite(Number(retryOffset)) ? Math.trunc(Number(retryOffset)) : 0
+      const baseIndex = (typeof sessionKey === 'string' && sessionKey.trim())
+        ? createHash('sha256').update(sessionKey).digest().readUInt32BE(0) % total
+        : Math.floor(Math.random() * total)
+      const index = ((baseIndex + offset) % total + total) % total
+      return { key: keys[index], index, total }
+    }
+  })
   return config
 }
 

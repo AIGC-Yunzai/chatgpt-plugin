@@ -3,6 +3,7 @@ import { newFetch } from '../utils/proxy.js'
 import _ from 'lodash'
 import { getMessageById, upsertMessage } from '../utils/history.js'
 import { BaseClient } from './BaseClient.js'
+import { appendTimeContextToClaudeMessages } from '../utils/timeContext.js'
 import { Config } from '../utils/config.js'
 import { sendToolCallForwardMsg, sendToolRoundTextForwardMsg } from '../utils/toolForward.js'
 import { normalizeModelText } from '../utils/thinking.js'
@@ -142,10 +143,11 @@ export class ClaudeAPIClient extends BaseClient {
     if (opt.system) {
       body.system = opt.system
     }
+    const outboundMessages = appendTimeContextToClaudeMessages(messages, opt.timeContext)
     body = Object.assign(body, {
       model: opt.model || this.model || 'claude-3-opus-20240229',
       max_tokens: opt.max_tokens || 65536,
-      messages,
+      messages: outboundMessages,
       stream: false
     })
     if (Number.isFinite(opt.temperature)) {

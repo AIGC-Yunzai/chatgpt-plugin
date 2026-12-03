@@ -4,6 +4,7 @@
  * Chat Completions message protocol used by chatgpt-api.js.
  */
 import { fetchWithConnectionRetry } from '../network-retry.js'
+import { appendTimeContextToResponsesInput } from '../timeContext.js'
 
 export class ResponsesAPI {
   constructor (opts = {}) {
@@ -104,7 +105,7 @@ export class ResponsesAPI {
     const timeout = timeoutMs ? setTimeout(() => controller.abort(), timeoutMs) : undefined
     const body = {
       ...requestParams,
-      input,
+      input: appendTimeContextToResponsesInput(input, opts.timeContext),
       instructions,
       store: Boolean(store),
       stream: false

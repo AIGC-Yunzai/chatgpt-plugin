@@ -92,32 +92,53 @@ const groupAutoReplyPrompt = `【群聊自主回复】
 - 拿不准是谁在跟谁说话时，当作旁听到的闲聊。如果消息里明确叫了你的名字，才按正常对话回应。不要提到这条说明，也不要输出判断过程。`
 
 for (const provider of ['api', 'responses', 'claude', 'gemini']) {
-  test(`${provider} 仅群聊自主回复在系统提示词末尾附加交流对象说明`, async () => {
+  test(`${provider} 仅群聊自主回复在正确载体附加交流对象说明`, async () => {
     const { selected } = groupHistoryFixture()
     await core.sendMessage(selected.raw_message, {}, provider, selected, {
       enableSmart: false, groupAutoReply: true,
       settings: { enableGroupContext: true, groupContextFromLatest: true }
     })
-    const system = requests.at(-1).options.system || requests.at(-1).options.systemMessage || requests.at(-1).options.instructions
-    assert.ok(system.endsWith(groupAutoReplyPrompt))
-    assert.equal(system.split('【群聊自主回复】').length - 1, 1)
-    assert.match(system, /最近消息/)
-    // 自主回复不能再断言「现在问你的人就是 TA」，否则与末尾的插话说明互相矛盾
-    assert.doesNotMatch(system, /who asks you now is/)
-    assert.match(system, /latest message is from .*not necessarily addressed to you/)
-    // 一对一的群上下文提示语（「回答问题」「不要把我和其他人弄混」）不适用于插话
-    assert.doesNotMatch(system, /回答问题的时候要主动参考/)
-    assert.match(system, /只用来理解大家在聊什么/)
+    const autoReq = requests.at(-1)
+    const system = autoReq.options.system || autoReq.options.systemMessage || autoReq.options.instructions
+    if (provider === 'gemini') {
+      // Gemini 将群聊上下文与自主回复提示下沉至尾部动态上下文，静态基线保持纯净（ADR-0018）
+      assert.doesNotMatch(system, /【群聊自主回复】|最近消息/)
+      assert.equal(autoReq.options.autoReplyPrompt, groupAutoReplyPrompt)
+      assert.match(autoReq.options.groupContext, /最近消息/)
+      assert.doesNotMatch(autoReq.options.groupContext, /who asks you now is/)
+      assert.match(autoReq.options.groupContext, /latest message is from .*not necessarily addressed to you/)
+      assert.doesNotMatch(autoReq.options.groupContext, /回答问题的时候要主动参考/)
+      assert.match(autoReq.options.groupContext, /只用来理解大家在聊什么/)
+    } else {
+      assert.ok(system.endsWith(groupAutoReplyPrompt))
+      assert.equal(system.split('【群聊自主回复】').length - 1, 1)
+      assert.match(system, /最近消息/)
+      // 自主回复不能再断言「现在问你的人就是 TA」，否则与末尾的插话说明互相矛盾
+      assert.doesNotMatch(system, /who asks you now is/)
+      assert.match(system, /latest message is from .*not necessarily addressed to you/)
+      // 一对一的群上下文提示语（「回答问题」「不要把我和其他人弄混」）不适用于插话
+      assert.doesNotMatch(system, /回答问题的时候要主动参考/)
+      assert.match(system, /只用来理解大家在聊什么/)
+    }
 
     await core.sendMessage(selected.raw_message, {}, provider, selected, {
       enableSmart: false, settings: { enableGroupContext: true, groupContextFromLatest: true }
     })
-    const normalSystem = requests.at(-1).options.system || requests.at(-1).options.systemMessage || requests.at(-1).options.instructions
-    assert.doesNotMatch(normalSystem, /【群聊自主回复】/)
-    // 普通对话保持原措辞与提示语
-    assert.match(normalSystem, /who asks you now is/)
-    assert.match(normalSystem, /不要把我和其他人弄混/)
-    assert.doesNotMatch(normalSystem, /只用来理解大家在聊什么/)
+    const normalReq = requests.at(-1)
+    const normalSystem = normalReq.options.system || normalReq.options.systemMessage || normalReq.options.instructions
+    if (provider === 'gemini') {
+      assert.doesNotMatch(normalSystem, /【群聊自主回复】/)
+      assert.equal(normalReq.options.autoReplyPrompt, undefined)
+      assert.match(normalReq.options.groupContext, /who asks you now is/)
+      assert.match(normalReq.options.groupContext, /不要把我和其他人弄混/)
+      assert.doesNotMatch(normalReq.options.groupContext, /只用来理解大家在聊什么/)
+    } else {
+      assert.doesNotMatch(normalSystem, /【群聊自主回复】/)
+      // 普通对话保持原措辞与提示语
+      assert.match(normalSystem, /who asks you now is/)
+      assert.match(normalSystem, /不要把我和其他人弄混/)
+      assert.doesNotMatch(normalSystem, /只用来理解大家在聊什么/)
+    }
   })
 
   test(`${provider} 自主回复使用群内最新补充信息，普通回复仍从原消息读取记录`, async () => {
@@ -126,12 +147,17 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
       enableSmart: false, settings: { enableGroupContext: true, groupContextFromLatest: true }
     })
     const request = requests.at(-1)
-    const system = request.options.system || request.options.systemMessage || request.options.instructions
+    const groupCarrier = provider === 'gemini'
+      ? request.options.groupContext
+      : (request.options.system || request.options.systemMessage || request.options.instructions)
     assert.deepEqual(request.prompt, provider === 'responses' ? [{ role: 'user', content: selected.raw_message }] : selected.raw_message)
-    assert.match(system, /蓝牙耳机/)
-    assert.match(system, /打游戏突然没声音了，但是麦克风还能用/)
-    assert.match(system, /messageId: latest-0/)
-    assert.doesNotMatch(system, /messageId: selected-message/)
+    assert.match(groupCarrier, /蓝牙耳机/)
+    assert.match(groupCarrier, /打游戏突然没声音了，但是麦克风还能用/)
+    assert.match(groupCarrier, /messageId: latest-0/)
+    assert.doesNotMatch(groupCarrier, /messageId: selected-message/)
+    if (provider === 'gemini') {
+      assert.doesNotMatch(request.options.system, /蓝牙耳机|messageId: latest-0/)
+    }
     assert.deepEqual(historyCalls, [{ seq: 0, count: latest.length }])
     assert.equal(selected.message_id, 'selected-message')
     assert.equal(selected.seq, 101)
@@ -140,9 +166,11 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
       enableSmart: false, settings: { enableGroupContext: true }
     })
     const normalRequest = requests.at(-1)
-    const normalSystem = normalRequest.options.system || normalRequest.options.systemMessage || normalRequest.options.instructions
-    assert.match(normalSystem, /messageId: selected-message/)
-    assert.doesNotMatch(normalSystem, /蓝牙耳机/)
+    const normalCarrier = provider === 'gemini'
+      ? normalRequest.options.groupContext
+      : (normalRequest.options.system || normalRequest.options.systemMessage || normalRequest.options.instructions)
+    assert.match(normalCarrier, /messageId: selected-message/)
+    assert.doesNotMatch(normalCarrier, /蓝牙耳机/)
     assert.deepEqual(historyCalls.at(-1), { seq: 101, count: latest.length - 1 })
   })
 
@@ -323,8 +351,13 @@ for (const type of ['api', 'responses', 'claude', 'gemini']) {
       assert.equal(last.clientOptions.apiBaseUrl || last.clientOptions.baseUrl, 'https://backup.invalid/v1')
       const system = request => request.options.system || request.options.systemMessage || request.options.instructions
       assert.equal(system(last), system(attempts[0]))
-      assert.ok(system(last).endsWith(groupAutoReplyPrompt))
-      assert.equal(system(last).split('【群聊自主回复】').length - 1, 1)
+      if (type === 'gemini') {
+        assert.doesNotMatch(system(last), /【群聊自主回复】/)
+        assert.equal(last.options.autoReplyPrompt, groupAutoReplyPrompt)
+      } else {
+        assert.ok(system(last).endsWith(groupAutoReplyPrompt))
+        assert.equal(system(last).split('【群聊自主回复】').length - 1, 1)
+      }
       assert.doesNotMatch(system(last), /不应采用/)
       if (type === 'responses') {
         assert.equal(last.options.previousResponseId, undefined)
@@ -439,7 +472,7 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
     }
   })
 
-  test(`${provider} 取图失败时提示只进 system，不进用户文本`, async () => {
+  test(`${provider} 取图失败时提示不进用户文本（非 Gemini 进 system，Gemini 下沉至尾部动态上下文）`, async () => {
     const cfg = Config.getConfig()
     const previous = cfg.mediaRecognitionSource
     cfg.mediaRecognitionSource = 'Orignal'
@@ -447,7 +480,12 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
       const e = { ...event, img: ['base64://不是图片'] }
       await core.sendMessage('这是什么', {}, provider, e, { enableSmart: false })
       const request = requests.at(-1)
-      assert.match(systemOf(request), /引用的图片获取失败/)
+      if (provider === 'gemini') {
+        assert.doesNotMatch(systemOf(request), /引用的图片获取失败/)
+        assert.match(request.options.quotedImageFailureHint || '', /引用的图片获取失败/)
+      } else {
+        assert.match(systemOf(request), /引用的图片获取失败/)
+      }
       assert.ok(!JSON.stringify(request.prompt).includes('引用的图片获取失败'), `${provider} 提示不得写进用户消息`)
     } finally {
       cfg.mediaRecognitionSource = previous
@@ -581,26 +619,26 @@ test('Core Gemini 开启回复通道协议时将 session 与 turn 上下文注�
   assert.ok(!onReq.options.system.includes('【会话首轮注入】'), '开启协议时 session 注入不得拼进 option.system')
   assert.ok(!onReq.options.system.includes('【每轮注入】'), '开启协议时 turn 注入不得拼进 option.system')
 
-  // 2) disableTools / search / codeExecution 旁路与协议关闭：照常追加进 option.system，不设 option.contextInjection
+  // 2) disableTools / search / codeExecution 旁路与协议关闭：Gemini 统一走 option.contextInjection（由客户端层下沉尾部），不进 option.system（ADR-0018）
   await core.sendMessage('你好', { isNewConversation: true }, 'gemini-sink-on', event, { enableSmart: false, disableTools: true })
   const disableToolsReq = requests.at(-1)
-  assert.equal(disableToolsReq.options.contextInjection, undefined)
-  assert.ok(disableToolsReq.options.system.includes(expectedFullInjection), 'disableTools 旁路时注入应保留在 option.system')
+  assert.equal(disableToolsReq.options.contextInjection, expectedFullInjection)
+  assert.ok(!disableToolsReq.options.system.includes(expectedFullInjection), 'disableTools 旁路时注入应走 option.contextInjection 而非 option.system')
 
   await core.sendMessage('你好', { isNewConversation: true }, 'gemini-sink-search', event, { enableSmart: false })
   const searchBypassReq = requests.at(-1)
-  assert.equal(searchBypassReq.options.contextInjection, undefined)
-  assert.ok(searchBypassReq.options.system.includes(expectedFullInjection), 'search 旁路时注入应保留在 option.system')
+  assert.equal(searchBypassReq.options.contextInjection, expectedFullInjection)
+  assert.ok(!searchBypassReq.options.system.includes(expectedFullInjection), 'search 旁路时注入应走 option.contextInjection 而非 option.system')
 
   await core.sendMessage('你好', { isNewConversation: true }, 'gemini-sink-code', event, { enableSmart: false })
   const codeBypassReq = requests.at(-1)
-  assert.equal(codeBypassReq.options.contextInjection, undefined)
-  assert.ok(codeBypassReq.options.system.includes(expectedFullInjection), 'codeExecution 旁路时注入应保留在 option.system')
+  assert.equal(codeBypassReq.options.contextInjection, expectedFullInjection)
+  assert.ok(!codeBypassReq.options.system.includes(expectedFullInjection), 'codeExecution 旁路时注入应走 option.contextInjection 而非 option.system')
 
   await core.sendMessage('你好', { isNewConversation: true }, 'gemini', event, { enableSmart: false })
   const offReq = requests.at(-1)
-  assert.equal(offReq.options.contextInjection, undefined)
-  assert.ok(offReq.options.system.includes(expectedFullInjection), '关闭协议时注入应保留在 option.system')
+  assert.equal(offReq.options.contextInjection, expectedFullInjection)
+  assert.ok(!offReq.options.system.includes(expectedFullInjection), '关闭协议时注入也应走 option.contextInjection 而非 option.system')
 
   // 3) 非 Gemini 提供商不受影响
   for (const provider of ['api', 'responses', 'claude']) {
@@ -682,11 +720,11 @@ test('Core Gemini 主备回退（开↔关回复通道协议混用）不通过 p
   assert.equal(primaryOn.options.geminiReplyChannel, true)
   assert.equal(primaryOn.options.geminiReplyChannelStyle, 'meow')
   assert.ok(!primaryOn.options.system.includes('【主备测试注入】'), '主开协议时注入不得进 option.system')
-  assert.equal(backupOff.options.contextInjection, undefined)
+  assert.equal(backupOff.options.contextInjection, '【主备测试注入】动态记忆片段')
   assert.equal(backupOff.options.geminiReplyChannel, false)
-  assert.ok(backupOff.options.system.includes('【主备测试注入】动态记忆片段'), '备关协议回退时不得因 prepared.system 漏掉上下文注入')
+  assert.ok(!backupOff.options.system.includes('【主备测试注入】'), '备关协议回退时注入应统一走 option.contextInjection 而非 option.system')
 
-  // 方向 2：主关协议 -> 失败回退 -> 备开协议（备不得把注入串进 option.system）
+  // 方向 2：主关协议 -> 失败回退 -> 备开协议（主备统一走 option.contextInjection，不污染 option.system）
   fetchCount = 0
   cfg.fallbackProviderId = 'gemini-fb-on'
   const beforeOffToOn = requests.length
@@ -700,9 +738,9 @@ test('Core Gemini 主备回退（开↔关回复通道协议混用）不通过 p
   const offToOnAttempts = requests.slice(beforeOffToOn)
   const primaryOff = offToOnAttempts[0]
   const backupOn = offToOnAttempts.at(-1)
-  assert.equal(primaryOff.options.contextInjection, undefined)
+  assert.equal(primaryOff.options.contextInjection, '【主备测试注入】动态记忆片段')
   assert.equal(primaryOff.options.geminiReplyChannel, false)
-  assert.ok(primaryOff.options.system.includes('【主备测试注入】动态记忆片段'), '主关协议时注入应在 option.system')
+  assert.ok(!primaryOff.options.system.includes('【主备测试注入】'), '主关协议时注入应走 option.contextInjection 而非 option.system')
   assert.equal(backupOn.options.contextInjection, '【主备测试注入】动态记忆片段')
   assert.equal(backupOn.options.geminiReplyChannel, true)
   assert.equal(backupOn.options.geminiReplyChannelStyle, 'meow')

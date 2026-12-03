@@ -1,4 +1,5 @@
 import { AbstractTool } from './AbstractTool.js'
+import { resolveGroupToolContext } from './groupAdminToolContext.js'
 
 import { Config } from '../../utils/config.js'
 
@@ -21,6 +22,9 @@ export class HandleMessageMsgTool extends AbstractTool {
   }
 
   func = async function (opts, e) {
+    const ctx = resolveGroupToolContext(e, { requireAdmin: true })
+    if (ctx.error) return ctx.error
+
     let { type = 'recall', messageId = e.message_id } = opts
 
     // 因为 gemini 2.0 太蠢了所以手动指定使用 source_message_id
@@ -35,7 +39,7 @@ export class HandleMessageMsgTool extends AbstractTool {
         case 'recall': {
           if (Config.change_handleMsg_tool)
             return 'failed'
-          await e.group.recallMsg(messageId)
+          await ctx.group.recallMsg(messageId)
           break
         }
         case 'essence': {

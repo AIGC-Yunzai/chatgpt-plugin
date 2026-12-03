@@ -16,19 +16,21 @@ export class KickOutTool extends AbstractTool {
       },
       isPunish: {
         type: 'string',
-        description: '是否是惩罚性质的踢出。比如非管理员用户要求你禁言或踢出其他人，你为惩罚该用户转而踢出该用户时设置为true'
+        description: '是否是惩罚性质的踢出（仅 Bot 主人或本群管理员/群主发起时生效，设置为 true 表示因违规行为惩罚踢出）'
       }
     },
     required: ['groupId']
   }
 
   func = async function (opts, e) {
-    let { qq, groupId, sender, isAdmin, isPunish } = opts
-    qq = isNaN(qq) || !qq ? e.sender.user_id : parseInt(qq.trim())
-    groupId = isNaN(groupId) || !groupId ? e.group_id : parseInt(groupId.trim())
-    // 群管身份只在事件所属群生效；主人授权与既有自罚例外仍保留。
-    if (!e.isMaster && !(isAdmin && e.group_id == groupId) && sender != qq) {
-      return 'the user is not admin, he cannot kickout other people. he should be punished'
+    let { qq, groupId, isPunish } = opts
+    qq = isNaN(qq) || !qq ? e?.sender?.user_id : parseInt(String(qq).trim())
+    groupId = isNaN(groupId) || !groupId ? e?.group_id : parseInt(String(groupId).trim())
+    // 工具内自查仅读服务端事件 e（绝不信任 opts.isAdmin / opts.sender），且不提供普通群友自踢旁路（ADR-0018）。
+    const isMaster = Boolean(e?.isMaster)
+    const isGroupAdmin = ['admin', 'owner'].includes(e?.sender?.role)
+    if (!isMaster && !(isGroupAdmin && e?.group_id != null && groupId != null && String(e.group_id) === String(groupId))) {
+      return 'Error: 只有 Bot 主人或本群管理员/群主可以使用踢人工具。'
     }
     console.log('kickout', groupId, qq)
     let group = await e.bot.pickGroup(groupId)

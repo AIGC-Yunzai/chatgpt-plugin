@@ -20,6 +20,7 @@ import {
 } from '../remoteSandboxSession.js'
 import { buildSandboxSubAgentPlan } from '../sandboxSubAgent.js'
 import { AbstractTool } from './AbstractTool.js'
+import { checkSandboxMasterOnly } from './sandboxMasterGuard.js'
 
 const MAX_CALL_FORWARD_CHARS = 6000
 
@@ -127,6 +128,9 @@ export class RemoteSandboxTool extends AbstractTool {
   }
 
   func = async function (args, e) {
+    const denied = checkSandboxMasterOnly(Config.remoteSandboxMasterOnly, e, '远程沙箱')
+    if (denied) return denied
+
     let planned
     try {
       planned = await buildSandboxSubAgentPlan('remote', args?.task, e)

@@ -58,12 +58,13 @@ describe('mergeTrustedToolArgs', () => {
 
 describe('KickOutTool 授权边界（端到端）', () => {
   /** 记录真实发生的踢人调用 */
-  function makeEvent({ userId = '10001' } = {}) {
+  function makeEvent({ userId = '10001', role = 'member', isMaster = false } = {}) {
     const kicked = []
     return {
       kicked,
       e: {
-        sender: { user_id: userId },
+        isMaster,
+        sender: { user_id: userId, role },
         group_id: '20001',
         bot: {
           pickGroup: async () => ({
@@ -75,28 +76,27 @@ describe('KickOutTool 授权边界（端到端）', () => {
   }
 
   test('非管理员伪造 isAdmin + sender，无法踢出他人', async () => {
-    const { kicked, e } = makeEvent({ userId: '10001' })
+    const { kicked, e } = makeEvent({ userId: '10001', role: 'member' })
     // 模拟模型被注入后输出的参数：既伪造 isAdmin，又把 sender 伪造成受害者
     const modelArgs = { qq: '88888', groupId: '20001', isAdmin: true, sender: '88888' }
     const result = await new KickOutTool().func(
       mergeTrustedToolArgs(modelArgs, { isAdmin: false, sender: '10001' }),
       e
     )
-    assert.match(result, /cannot kickout other people/)
+    assert.match(result, /^Error: /)
     assert.deepEqual(kicked, [], '不得真的调用踢人接口')
   })
 
-  test('对照：直接传未合并的模型参数时，绕过是成立的（说明该测试确实约束了合并方向）', async () => {
-    // 这一条钉住"为什么必须修合并顺序"：把模型参数原样交给工具，鉴权就被绕过。
-    const { kicked, e } = makeEvent({ userId: '10001' })
+  test('纵深防御：即使未合并直接传入伪造的模型参数，KickOutTool 纯读服务端事件 e 仍拒绝提权', async () => {
+    const { kicked, e } = makeEvent({ userId: '10001', role: 'member' })
     const modelArgs = { qq: '88888', groupId: '20001', isAdmin: true, sender: '88888' }
     const result = await new KickOutTool().func(modelArgs, e)
-    assert.doesNotMatch(result, /cannot kickout/)
-    assert.deepEqual(kicked, ['88888'])
+    assert.match(result, /^Error: /)
+    assert.deepEqual(kicked, [])
   })
 
   test('真实管理员的正常路径不受影响', async () => {
-    const { kicked, e } = makeEvent({ userId: '10001' })
+    const { kicked, e } = makeEvent({ userId: '10001', role: 'admin' })
     const modelArgs = { qq: '88888', groupId: '20001' }
     const result = await new KickOutTool().func(
       mergeTrustedToolArgs(modelArgs, { isAdmin: true, sender: '10001' }),

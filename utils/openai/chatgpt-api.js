@@ -7,6 +7,7 @@ import * as types from './types.js';
 import globalFetch from 'node-fetch';
 import { fetchSSE } from './fetch-sse.js';
 import { syncInnerOs } from '../innerOs.js';
+import { appendTimeContextToOpenAIMessages } from '../timeContext.js';
 import { fetchWithConnectionRetry } from '../network-retry.js';
 const CHATGPT_MODEL = 'gpt-4o-mini';
 function extractTextContent(content) {
@@ -333,7 +334,7 @@ export class ChatGPTAPI {
             const body = {
                 ...this._completionParams,
                 ...completionParams,
-                messages,
+                messages: appendTimeContextToOpenAIMessages(messages, opts.timeContext),
                 stream
             };
             if (stream) {
