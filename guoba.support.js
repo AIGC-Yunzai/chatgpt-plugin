@@ -61,6 +61,44 @@ function botAccountOptions(source = Config.getConfig()) {
 }
 
 /**
+ * 锅巴 GSubForm 列表卡片只原样展示字段值、不做 Select 的 value→label 映射；
+ * 展示层用全局唯一的 providerLabel(row) 替代内部 UUID，保存时再反查回稳定 UUID 落盘。
+ */
+function formatProviderInputControlsForGuoba(rules, source) {
+  const list = Array.isArray(rules) ? rules : []
+  const byId = new Map(listProviders(source).map(row => [row.id, providerLabel(row)]))
+  return list.map(rule => {
+    const cloned = lodash.cloneDeep(rule)
+    if (cloned && typeof cloned === 'object') {
+      const id = String(cloned.providerId ?? '').trim()
+      if (id && byId.has(id)) cloned.providerId = byId.get(id)
+    }
+    return cloned
+  })
+}
+
+function resolveProviderInputControlsFromGuoba(rules, candidate, previousConfig) {
+  if (!Array.isArray(rules)) return rules
+  const currentRows = listProviders(candidate)
+  const currentIds = new Set(currentRows.map(row => row.id))
+  const currentByLabel = new Map(currentRows.map(row => [providerLabel(row), row.id]))
+  const prevByLabel = new Map(listProviders(previousConfig).map(row => [providerLabel(row), row.id]))
+  return rules.map(rule => {
+    if (!rule || typeof rule !== 'object') return rule
+    const cloned = lodash.cloneDeep(rule)
+    const raw = String(cloned.providerId ?? '').trim()
+    if (raw && !currentIds.has(raw)) {
+      if (currentByLabel.has(raw)) {
+        cloned.providerId = currentByLabel.get(raw)
+      } else if (prevByLabel.has(raw)) {
+        cloned.providerId = prevByLabel.get(raw)
+      }
+    }
+    return cloned
+  })
+}
+
+/**
  * 粘贴导入的成功提示后缀：用户唯一能确认「解析成了什么、有哪些键没用上」的反馈
  *
  * @param {{ importedMcpServers: string[], importedHookCount: number, ignoredKeys: string[] }|null} summary
@@ -91,6 +129,7 @@ export function supportGuoba() {
   const providers = listProviders(rawConfig)
   const accountOptions = botAccountOptions(rawConfig)
   const providerOptions = providers.map(row => ({ label: providerLabel(row), value: row.id }))
+  const providerLabelOptions = providers.map(row => ({ label: providerLabel(row), value: providerLabel(row) }))
   const geminiProviderOptions = providers.filter(row => row.type === 'gemini').map(row => ({ label: providerLabel(row), value: row.id }))
   const result = {
     // 插件信息，将会显示在前端页面
@@ -473,14 +512,14 @@ export function supportGuoba() {
                 bottomHelpMessage: '选择要配置输入控制与路由的具体模型条目（同一条目只能配置一条规则）。',
                 component: 'Select',
                 componentProps: {
-                  options: providerOptions
+                  options: providerLabelOptions
                 }
               },
               {
                 field: 'bindBotIds',
                 label: '绑定 Bot 账号',
                 defaultValue: [],
-                bottomHelpMessage: '勾选后，来自这些 Bot 账号的消息将优先使用所选提供商；未绑定的账号回落默认提供商。同一账号不能同时绑定到多条规则。',
+                bottomHelpMessage: '勾选后，来自这些 Bot 账号的消息将固定使用所选提供商（不走全局默认，也不走全局失败回退）；未绑定的账号使用默认提供商。同一账号不能同时绑定到多条规则。',
                 component: 'Select',
                 componentProps: {
                   mode: 'tags',
@@ -3070,7 +3109,7 @@ export function supportGuoba() {
         })
         configObj.groupReply = normalizeGroupReplyConfig(configObj.groupReply)
         configObj.avatarReply = normalizeAvatarReplyConfig(configObj.avatarReply)
-        configObj.providerInputControls = lodash.cloneDeep(Array.isArray(configObj.providerInputControls) ? configObj.providerInputControls : [])
+        configObj.providerInputControls = formatProviderInputControlsForGuoba(configObj.providerInputControls, Config.getConfig())
         configObj.mcpServers = formatMcpServersForGuoba(configObj.mcpServers)
         // 粘贴导入框是瞬时 UI 字段：恒回空串，前端保存成功后重新拉配置回填，即完成「清空」
         configObj.entriesImport = ''
@@ -3080,7 +3119,8 @@ export function supportGuoba() {
       },
       // 设置配置的方法（前端点确定后调用的方法）
       async setConfigData(data, { Result }) {
-        const candidate = lodash.cloneDeep(Config.getConfig())
+        const previousConfig = Config.getConfig()
+        const candidate = lodash.cloneDeep(previousConfig)
         try {
           // 粘贴导入必须在主循环之前处理并把结果写回 data.mcpServers / data.hookServers：依赖
           // Object.entries 的字段顺序会在面板里换位置后失效。写回的是行数组，由下面各自的分支序列化
@@ -3163,6 +3203,14 @@ export function supportGuoba() {
 
             // 使用 lodash 处理锅巴传入的 点分隔 keyPath
             lodash.set(candidate, keyPath, value)
+          }
+
+          if (Object.hasOwn(data, 'providerInputControls')) {
+            candidate.providerInputControls = resolveProviderInputControlsFromGuoba(
+              candidate.providerInputControls,
+              candidate,
+              previousConfig
+            )
           }
 
           // 正确储存azureRoleSelect结果

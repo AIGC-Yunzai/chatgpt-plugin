@@ -331,9 +331,11 @@ for (const type of ['api', 'responses', 'claude', 'gemini']) {
   test(`${type} 同协议备用使用独立连接和生成参数，沿用主提示词并携带本地历史`, async () => {
     const { MODEL_FIELDS, KEY_FIELDS, URL_FIELDS, PROMPT_FIELDS } = await import('../utils/providerProfiles.js')
     const raw = Config.getConfig()
+    const prevDefault = raw.defaultProviderId
     const primary = raw.modelProviders[type][0]
     const backup = { ...primary, id: `${type}-backup`, name: '备用', [MODEL_FIELDS[type]]: 'backup-model', [KEY_FIELDS[type]]: 'backup-key', [URL_FIELDS[type]]: 'https://backup.invalid/v1', [PROMPT_FIELDS[type]]: '不应采用的备用人设' }
     raw.modelProviders[type].push(backup)
+    raw.defaultProviderId = primary.id
     raw.fallbackProviderId = backup.id
     const before = requests.length
     scriptedReply = (client, options) => {
@@ -369,6 +371,7 @@ for (const type of ['api', 'responses', 'claude', 'gemini']) {
     } finally {
       scriptedReply = undefined
       raw.modelProviders[type].pop()
+      raw.defaultProviderId = prevDefault
       raw.fallbackProviderId = ''
     }
   })
@@ -693,9 +696,11 @@ test('Core Gemini 主备回退（开↔关回复通道协议混用）不通过 p
     }
   )
 
+  const prevDefault = cfg.defaultProviderId
   t.after(() => {
     scriptedReply = undefined
     cfg.modelProviders.gemini = originalGemini
+    cfg.defaultProviderId = prevDefault
     cfg.fallbackProviderId = prevFallback
     cfg.enableHooks = prevEnableHooks
     cfg.hookServers = prevHookServers
@@ -704,6 +709,7 @@ test('Core Gemini 主备回退（开↔关回复通道协议混用）不通过 p
 
   // 方向 1：主开协议 -> 失败回退 -> 备关协议（备不得漏掉上下文注入）
   fetchCount = 0
+  cfg.defaultProviderId = 'gemini-fb-on'
   cfg.fallbackProviderId = 'gemini-fb-off'
   const beforeOnToOff = requests.length
   scriptedReply = client => {
@@ -726,6 +732,7 @@ test('Core Gemini 主备回退（开↔关回复通道协议混用）不通过 p
 
   // 方向 2：主关协议 -> 失败回退 -> 备开协议（主备统一走 option.contextInjection，不污染 option.system）
   fetchCount = 0
+  cfg.defaultProviderId = 'gemini-fb-off'
   cfg.fallbackProviderId = 'gemini-fb-on'
   const beforeOffToOn = requests.length
   scriptedReply = client => {

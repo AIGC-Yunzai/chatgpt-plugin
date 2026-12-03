@@ -531,6 +531,12 @@ test('锅巴面板布局：对话通用设置暴露 providerInputControls，4 �
   assert.equal(providerIdField?.component, 'Select')
   assert.equal(providerIdField?.required, true)
   assert.equal(providerIdField?.componentProps?.options?.length, 4)
+  assert.deepEqual(providerIdField?.componentProps?.options?.[0], { label: 'Chat API - Chat默认', value: 'Chat API - Chat默认' })
+  assert.deepEqual(before.displayed.providerInputControls.map(r => r.providerId), [
+    'Chat API - Chat默认',
+    'Claude - Claude默认',
+    'Gemini - Gemini默认'
+  ])
   assert.equal(bindBotIdsField?.component, 'Select')
   assert.equal(bindBotIdsField?.componentProps?.mode, 'tags')
   assert.equal(ctxField?.component, 'Switch')
@@ -544,6 +550,20 @@ test('锅巴面板布局：对话通用设置暴露 providerInputControls，4 �
     assert.equal(fields.includes('enableContextInjection'), false, `modelProviders.${type} 不应再包含 enableContextInjection`)
     assert.equal(fields.includes('geminiEnableMcp'), false, `modelProviders.${type} 不应再包含 geminiEnableMcp`)
   }
+
+  // 通过可读名称提交（且同次保存改名提供商），落盘仍保存稳定 UUID，重读展示新名称
+  const renamedSave = g.run(`
+    const current = await guoba.getConfigData()
+    const nextGemini = structuredClone(current.modelProviders.gemini)
+    nextGemini[0].name = 'Gemini新名'
+    return await guoba.setConfigData({
+      'modelProviders.gemini': nextGemini,
+      providerInputControls: structuredClone(current.providerInputControls)
+    }, { Result })
+  `)
+  assert.equal(renamedSave.returned.ok, true)
+  assert.equal(renamedSave.displayed.providerInputControls[2].providerId, 'Gemini - Gemini新名')
+  assert.equal(JSON.parse(fs.readFileSync(g.file, 'utf8')).providerInputControls[2].providerId, 'g1')
 
   // 通过锅巴保存清空规则并重载，确认旧字段不会复活
   const saved = g.run(`

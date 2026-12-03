@@ -241,14 +241,13 @@ class Core {
   async sendMessage(prompt, conversation = {}, use, e, opt = {}) {
     const source = opt.providerSource || structuredClone(Config.getConfig())
     const main = (!use || use === 'current') ? resolveProviderForEvent(e, source) : resolveProvider(use, source)
-    let backup = opt.allowFallback && source.fallbackProviderId ? resolveProvider(source.fallbackProviderId, source) : null
+    const isDefaultMain = main.id === source.defaultProviderId
+    // 仅走全局默认提供商时才启用全局失败回退；账号绑定或显式指定的非默认条目不走全局回退（仅本条目重试一次）
+    const backup = (opt.allowFallback && isDefaultMain && source.fallbackProviderId)
+      ? resolveProvider(source.fallbackProviderId, source)
+      : null
     if (backup && (backup.type !== main.type || backup.id === main.id)) {
-      // 命中账号绑定条目时，全局回退可能与当前绑定条目跨协议或恰为同一条目，此时安全跳过回退而非阻断对话
-      if (main.id !== source.defaultProviderId) {
-        backup = null
-      } else {
-        throw new Error('失败回退配置与主模型不匹配，请在锅巴重新选择')
-      }
+      throw new Error('失败回退配置与主模型不匹配，请在锅巴重新选择')
     }
     const prepared = {}
     const owner = this

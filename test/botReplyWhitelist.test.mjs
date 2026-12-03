@@ -228,6 +228,11 @@ test('锅巴 providerInputControls 暴露绑定 Bot 账号多选框，复用 Bot
   assert.match(conflictRes.message, /3654696278/)
   assert.equal(okRes.ok, true)
   assert.deepEqual(afterControls, [
+    { providerId: 'Chat API - Chat默认', bindBotIds: ['3654696278'], enableContextInjection: true, enableMcp: true },
+    { providerId: 'Gemini - Gemini默认', bindBotIds: ['web_adapter'], enableContextInjection: true, enableMcp: true }
+  ])
+  const savedOnDisk = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.deepEqual(savedOnDisk.providerInputControls, [
     { providerId: 'a1', bindBotIds: ['3654696278'], enableContextInjection: true, enableMcp: true },
     { providerId: 'g1', bindBotIds: ['web_adapter'], enableContextInjection: true, enableMcp: true }
   ])

@@ -200,21 +200,21 @@ test('主对话 abstractChat 与 Core.sendMessage 缺省 use 均按账号绑定�
   assert.equal(clientCalls[0].provider, 'gemini')
 })
 
-test('Core.sendMessage 失败回退兼容账号绑定：同协议启用、跨协议或同 ID 安全跳过，全局默认仍严格校验', async () => {
+test('Core.sendMessage 失败回退边界：账号绑定或显式指定的非默认条目不走全局回退，仅全局默认启用并严格校验', async () => {
   resetState()
   const makeEvent = selfId => ({ self_id: selfId, user_id: 'u1', sender: { user_id: 'u1' }, reply: async () => {} })
 
-  // 1. 绑定条目(gem-web) + 跨协议全局回退(api-backup) -> 安全跳过回退，不抛错
+  // 1. 绑定条目(gem-web) + 跨协议全局回退(api-backup) -> 不走全局回退，不抛错
   Config.fallbackProviderId = 'api-backup'
   const okCross = await Core.sendMessage('跨协议不报错', {}, 'gem-web', makeEvent('web_adapter'), { allowFallback: true })
   assert.equal(okCross.actualProviderId, 'gem-web')
 
-  // 2. 绑定条目(gem-web) + 同 ID 全局回退(gem-web) -> 安全跳过回退，不抛错
+  // 2. 绑定条目(gem-web) + 同 ID 全局回退(gem-web) -> 不走全局回退，不抛错
   Config.fallbackProviderId = 'gem-web'
   const okSame = await Core.sendMessage('同ID不报错', {}, 'gem-web', makeEvent('web_adapter'), { allowFallback: true })
   assert.equal(okSame.actualProviderId, 'gem-web')
 
-  // 3. 绑定条目(gem-web) + 同协议不同 ID 全局回退(gem-backup) -> 主失败后启用备用
+  // 3. 绑定条目(gem-web) + 同协议不同 ID 全局回退(gem-backup) -> 主失败仅本条目重试一次，不切全局备用
   Config.fallbackProviderId = 'gem-backup'
   let attempts = 0
   scriptedClientReply = async (clientOpts) => {
@@ -222,11 +222,26 @@ test('Core.sendMessage 失败回退兼容账号绑定：同协议启用、跨协
     if (clientOpts.key === 'k-gem-1') throw new Error('主条目临时故障')
     return { text: '备用成功', id: 'msg-bak' }
   }
-  const fallbackRes = await Core.sendMessage('触发回退', {}, 'gem-web', makeEvent('web_adapter'), { allowFallback: true })
-  assert.equal(fallbackRes.actualProviderId, 'gem-backup')
+  await assert.rejects(
+    () => Core.sendMessage('绑定不走全局回退', {}, 'gem-web', makeEvent('web_adapter'), { allowFallback: true }),
+    /主条目临时故障/
+  )
+  assert.equal(attempts, 2) // 仅本条目首次 + 重试 1 次，不切 gem-backup
+
+  // 4. 命中全局默认条目(api-default) + 同协议全局回退(api-backup) -> 正常回退备用
+  Config.fallbackProviderId = 'api-backup'
+  attempts = 0
+  scriptedClientReply = async (clientOpts) => {
+    attempts++
+    if (clientOpts.apiKey === 'k-api-1') throw new Error('默认主条目临时故障')
+    return { text: '默认备用成功', id: 'msg-api-bak' }
+  }
+  const defaultFallbackRes = await Core.sendMessage('默认触发回退', {}, 'api-default', makeEvent('10001'), { allowFallback: true })
+  assert.equal(defaultFallbackRes.actualProviderId, 'api-backup')
   assert.equal(attempts, 3) // 主 2 次 + 备 1 次
 
-  // 4. 命中全局默认条目(api-default) + 跨协议全局回退(gem-backup) -> 保持抛出不匹配错误
+  // 5. 命中全局默认条目(api-default) + 跨协议全局回退(gem-backup) -> 保持抛出不匹配错误
+  Config.fallbackProviderId = 'gem-backup'
   scriptedClientReply = undefined
   await assert.rejects(
     () => Core.sendMessage('默认跨协议报错', {}, 'api-default', makeEvent('10001'), { allowFallback: true }),
